@@ -3,6 +3,7 @@
 All notable changes to this project will be documented in this file.
 
 ## [1.3.0] - 2026-12-05
+Happy holidays!
 - Sync dialog: a Close button on the result screen, a failed run is shown in the dialog instead of only a notice, and declining the deletion prompt keeps the analysis open.
 - Settings: the connection test shows status icons, Restore defaults moved to its own group and now asks for confirmation, and settings are grouped by purpose.
 - The sync screen shows a progress bar, and status and progress are announced to screen readers.
