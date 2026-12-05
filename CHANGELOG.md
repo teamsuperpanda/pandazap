@@ -2,11 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [1.3.0] - 2026-12-05
 - Sync dialog: a Close button on the result screen, a failed run is shown in the dialog instead of only a notice, and declining the deletion prompt keeps the analysis open.
 - Settings: the connection test shows status icons, Restore defaults moved to its own group and now asks for confirmation, and settings are grouped by purpose.
-- Accessibility: sync status and progress are announced to screen readers.
+- The sync screen shows a progress bar, and status and progress are announced to screen readers.
 - Fixed: disabled buttons in the dialogs now look disabled.
+- Fixed: the Delete button in the delete confirmation uses the warning style.
 - Fixed: the connection test no longer prints the words "loading", "error" or "disconnected" as text.
 - Fixed: the port setting explains that it is ignored when the URL already contains a port.
 
