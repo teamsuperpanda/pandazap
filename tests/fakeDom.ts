@@ -15,7 +15,13 @@ export class FakeEl {
   disabled = false;
   onclick: (() => void) | null = null;
   onkeydown: ((event: KeyboardEvent) => void) | null = null;
+  parentElement: FakeEl | null = null;
   private readonly attrs = new Map<string, string>();
+
+  /** Same meaning as the DOM property: attached under some parent. */
+  get isConnected(): boolean {
+    return this.parentElement !== null;
+  }
 
   readonly classList = {
     add: (...names: string[]): void => {
@@ -48,8 +54,23 @@ export class FakeEl {
   }
 
   empty(): void {
+    for (const child of this.children) child.detach();
     this.children.length = 0;
     this.textContent = '';
+  }
+
+  remove(): void {
+    const parent = this.parentElement;
+    if (!parent) return;
+    const index = parent.children.indexOf(this);
+    if (index >= 0) parent.children.splice(index, 1);
+    this.detach();
+  }
+
+  /** Detaches this element and every descendant, like the real DOM. */
+  private detach(): void {
+    for (const child of this.children) child.detach();
+    this.parentElement = null;
   }
 
   addClass(...names: string[]): void {
@@ -81,6 +102,7 @@ export class FakeEl {
       if (arg.cls) element.addClass(...arg.cls.split(' '));
       if (arg.text !== undefined) element.textContent = arg.text;
     }
+    element.parentElement = this;
     this.children.push(element);
     return element;
   }

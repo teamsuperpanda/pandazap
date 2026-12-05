@@ -59,6 +59,12 @@ export class SyncModal extends Modal {
   private summaryEl!: HTMLDivElement;
   private buttonsEl!: HTMLDivElement;
   private resultsEl!: HTMLDivElement;
+  /** Last rendered status key, so identical content is not re-announced. */
+  private lastStatusKey: string | null = null;
+  /** Persisted progress nodes, so the live region is announced on update. */
+  private progressTextEl: HTMLSpanElement | null = null;
+  private progressBarEl: HTMLProgressElement | null = null;
+  private cancelBtnEl: HTMLButtonElement | null = null;
 
   constructor(app: App, plugin: PandaZapPlugin, batchContext?: BatchSyncContext) {
     super(app);
@@ -115,6 +121,8 @@ export class SyncModal extends Modal {
     header.createEl('h2', { text: 'Panda Zap' });
 
     this.statusEl = contentEl.createDiv('panda-zap-status-container');
+    this.statusEl.setAttr('role', 'status');
+    this.statusEl.setAttr('aria-live', 'polite');
     this.summaryEl = contentEl.createDiv('panda-zap-summary');
     this.buttonsEl = contentEl.createDiv('panda-zap-button-container');
     this.resultsEl = contentEl.createDiv('panda-zap-results hidden');
@@ -132,22 +140,32 @@ export class SyncModal extends Modal {
   }
 
   private renderStatus(): void {
-    this.statusEl.empty();
     const connection = this.controller.connection;
-    if (!connection) {
+    // The connection check classifies its own failures, so keep the state as
+    // returned. Analysis failures are tracked separately and must not be
+    // reported as a connection problem.
+    const status = connection
+      ? describeSyncModalStatus(connection, this.controller.analysisError, ANKI_CONNECT_VERSION)
+      : null;
+    // The live region only re-announces when its content changes, so skip a
+    // rebuild that would produce identical text on every progress tick.
+    const key = [
+      connection?.status ?? 'connecting',
+      status?.title ?? '',
+      status?.detail ?? '',
+      status?.analysisError ?? '',
+      this.batchContext?.notePaths.length ?? 0,
+      this.batchContext?.totalCards ?? 0,
+    ].join('|');
+    if (key === this.lastStatusKey) return;
+    this.lastStatusKey = key;
+
+    this.statusEl.empty();
+    if (!status) {
       const loadingDiv = this.statusEl.createDiv('panda-zap-status-minimal');
       loadingDiv.createSpan({ text: 'Connecting to Anki...', cls: 'panda-zap-status-text' });
       return;
     }
-
-    // The connection check classifies its own failures, so keep the state as
-    // returned. Analysis failures are tracked separately and must not be
-    // reported as a connection problem.
-    const status = describeSyncModalStatus(
-      connection,
-      this.controller.analysisError,
-      ANKI_CONNECT_VERSION
-    );
 
     if (!this.controller.isConnected) {
       const statusDiv = this.statusEl.createDiv('panda-zap-status-minimal');
@@ -182,7 +200,8 @@ export class SyncModal extends Modal {
   }
 
   private renderSummary(): void {
-    const hide = this.controller.phase === 'syncing' || this.controller.phase === 'done';
+    const hide =
+      this.controller.phase === 'syncing' || this.controller.phase === 'done' || this.isSyncFailed;
     this.toggleHidden(this.summaryEl, hide);
     this.summaryEl.empty();
     if (hide) return;
@@ -232,7 +251,7 @@ export class SyncModal extends Modal {
 
   private renderButtons(): void {
     const phase = this.controller.phase;
-    const hide = phase === 'syncing' || phase === 'done';
+    const hide = phase === 'syncing' || phase === 'done' || this.isSyncFailed;
     this.toggleHidden(this.buttonsEl, hide);
     this.buttonsEl.empty();
     if (hide) return;
@@ -280,33 +299,100 @@ export class SyncModal extends Modal {
 
   private renderResults(): void {
     const phase = this.controller.phase;
-    const visible = phase === 'syncing' || phase === 'done';
+    const visible = phase === 'syncing' || phase === 'done' || this.isSyncFailed;
     this.toggleHidden(this.resultsEl, !visible);
-    this.resultsEl.empty();
-    if (!visible) return;
+    if (!visible) {
+      this.resultsEl.empty();
+      this.clearProgressNodes();
+      return;
+    }
 
+    // A live region has to be in the document before its text changes, so the
+    // progress row persists across ticks and only its contents are updated.
     if (phase === 'syncing') {
       this.renderProgress();
       return;
     }
+    this.resultsEl.empty();
+    this.clearProgressNodes();
+    if (this.isSyncFailed) {
+      const item = this.resultsEl.createDiv('panda-zap-result-item');
+      item.createSpan({
+        text: `Sync failed: ${this.controller.lastError ?? 'Unknown error'}`,
+      });
+      this.renderCloseButton();
+      return;
+    }
     if (this.controller.result) this.renderSyncResults(this.controller.result);
+    this.renderCloseButton();
+  }
+
+  /** Close control for a finished or failed run, which has no action buttons. */
+  private renderCloseButton(): void {
+    const group = this.resultsEl.createDiv('panda-zap-button-group');
+    const closeBtn = group.createEl('button', {
+      text: 'Close',
+      cls: 'panda-zap-btn panda-zap-btn-secondary',
+    });
+    closeBtn.onclick = () => this.close();
+  }
+
+  private get isSyncFailed(): boolean {
+    return this.controller.phase === 'failed' && this.controller.lastError !== null;
   }
 
   private renderProgress(): void {
-    const progressRow = this.resultsEl.createDiv('panda-zap-result-item');
     const { processed, total } = this.controller;
     // The run may finish before the first progress callback, so keep a plain
     // label until there is a count to show.
     const progressText = total > 0 ? `Processed ${processed} / ${total} cards` : 'Syncing...';
-    progressRow.createSpan({ text: progressText });
+
+    if (this.progressTextEl?.isConnected) {
+      this.progressTextEl.textContent = progressText;
+      this.updateProgressBar(total, processed);
+      if (this.cancelBtnEl) {
+        this.cancelBtnEl.textContent = this.controller.isCancelling ? 'Cancelling...' : 'Cancel';
+        this.cancelBtnEl.disabled = this.controller.isCancelling;
+      }
+      return;
+    }
+
+    this.resultsEl.empty();
+    this.progressBarEl = null;
+    const progressRow = this.resultsEl.createDiv('panda-zap-result-item');
+    this.progressTextEl = progressRow.createSpan({ text: progressText });
+    this.progressTextEl.setAttr('aria-live', 'polite');
+    this.updateProgressBar(total, processed);
 
     const cancelRow = this.resultsEl.createDiv('panda-zap-button-group');
-    const cancelBtn = cancelRow.createEl('button', {
+    this.cancelBtnEl = cancelRow.createEl('button', {
       text: this.controller.isCancelling ? 'Cancelling...' : 'Cancel',
       cls: 'panda-zap-btn panda-zap-btn-tertiary',
     });
-    cancelBtn.disabled = this.controller.isCancelling;
-    cancelBtn.onclick = () => this.controller.cancelSync();
+    this.cancelBtnEl.disabled = this.controller.isCancelling;
+    this.cancelBtnEl.onclick = () => this.controller.cancelSync();
+  }
+
+  /** Adds, updates or removes the bar beside the persistent progress text. */
+  private updateProgressBar(total: number, processed: number): void {
+    if (total <= 0) {
+      this.progressBarEl?.remove();
+      this.progressBarEl = null;
+      return;
+    }
+    if (!this.progressBarEl) {
+      const row = this.progressTextEl?.parentElement;
+      if (!row) return;
+      this.progressBarEl = row.createEl('progress', { cls: 'panda-zap-result-progress' });
+    }
+    this.progressBarEl.setAttr('max', String(total));
+    this.progressBarEl.setAttr('value', String(processed));
+  }
+
+  private clearProgressNodes(): void {
+    this.progressTextEl = null;
+    this.progressBarEl = null;
+    this.cancelBtnEl = null;
   }
 
   private renderSyncResults(result: SyncResult): void {
@@ -401,7 +487,6 @@ export class SyncModal extends Modal {
         );
         return;
       case 'deletion-cancelled':
-        this.close();
         return;
       case 'nothing-to-sync':
         this.reportNothingToSync();

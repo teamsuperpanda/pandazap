@@ -382,6 +382,9 @@ export class SyncModalController {
   private async analyze(): Promise<void> {
     this.phase = 'analyzing';
     this.analysis = null;
+    // A stale run error must not survive a fresh analysis or it would be
+    // reported as the new result.
+    this.lastError = null;
     this.analysisError = null;
     this.notify();
     try {

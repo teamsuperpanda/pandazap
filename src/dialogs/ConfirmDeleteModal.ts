@@ -42,8 +42,8 @@ export class ConfirmDeleteModal extends Modal {
     const { contentEl } = this;
     contentEl.empty();
     contentEl.addClass('panda-zap-delete-confirm');
-    contentEl.createEl('h3', { text: 'Confirm deletion' });
-    const message = contentEl.createDiv('panda-zap-delete-msg');
+    contentEl.createEl('h2', { text: 'Confirm deletion' });
+    const message = contentEl.createDiv('panda-zap-confirm-msg');
     message.textContent = describeDeleteConfirmation(this.details);
 
     const buttons = contentEl.createDiv('panda-zap-button-row');
@@ -57,7 +57,7 @@ export class ConfirmDeleteModal extends Modal {
     };
 
     const confirm = buttons.createEl('button', {
-      cls: 'panda-zap-btn panda-zap-btn-primary',
+      cls: 'panda-zap-btn mod-warning',
       text: 'Delete',
     });
     confirm.onclick = () => {

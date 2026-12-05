@@ -41,7 +41,7 @@ export class ConfirmModal extends Modal {
     const heading = contentEl.createDiv('panda-zap-confirm-heading');
     const icon = heading.createSpan('panda-zap-confirm-icon');
     setIcon(icon, 'alert-triangle');
-    heading.createEl('h3', { text: this.options.title });
+    heading.createEl('h2', { text: this.options.title });
 
     contentEl.createEl('p', { text: this.options.message, cls: 'panda-zap-confirm-msg' });
 

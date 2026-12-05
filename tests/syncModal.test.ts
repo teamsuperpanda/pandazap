@@ -225,6 +225,103 @@ describe('SyncModal view', () => {
     );
   });
 
+  it('offers a Close control when a run finishes, even with no cards', async () => {
+    const plugin = pluginStub({
+      context: createSyncContext([{ question: 'Q', answer: 'A' }], 'mine.md'),
+    });
+    const modal = await openModal(plugin);
+    const closeSpy = vi.spyOn(Modal.prototype, 'close');
+
+    clickButton(content(modal), 'Sync to Anki');
+    await vi.waitFor(() => expect(modal.controller.phase).toBe('done'));
+
+    const closeBtn = findByTagAndText(content(modal), 'button', 'Close');
+    expect(closeBtn).toBeDefined();
+    closeBtn?.onclick?.();
+
+    expect(closeSpy).toHaveBeenCalled();
+  });
+
+  it('renders a failed sync in the results instead of only a notice', async () => {
+    const plugin = pluginStub({
+      context: createSyncContext([{ question: 'Q', answer: 'A' }], 'mine.md'),
+    });
+    plugin.syncCardsToAnki.mockRejectedValue(new Error('boom'));
+    const modal = await openModal(plugin);
+
+    clickButton(content(modal), 'Sync to Anki');
+    await vi.waitFor(() => expect(modal.controller.phase).toBe('failed'));
+
+    expect(textOf(content(modal))).toContain('Sync failed: boom');
+    expect(findByTagAndText(content(modal), 'button', 'Close')).toBeDefined();
+    expect(findByTagAndText(content(modal), 'button', 'Sync to Anki')).toBeUndefined();
+  });
+
+  it('updates one progress row in place instead of rebuilding it per tick', async () => {
+    const plugin = pluginStub({
+      context: createSyncContext([{ question: 'Q', answer: 'A' }], 'mine.md'),
+    });
+    let progress: SyncRunOptions['onProgress'];
+    let release: ((result: SyncResult) => void) | undefined;
+    plugin.syncCardsToAnki.mockImplementation((...args: unknown[]) => {
+      progress = (args[3] as SyncRunOptions).onProgress;
+      return new Promise<SyncResult>((resolve) => {
+        release = resolve;
+      });
+    });
+    const modal = await openModal(plugin);
+    clickButton(content(modal), 'Sync to Anki');
+    await vi.waitFor(() => expect(progress).toBeDefined());
+
+    progress?.(1, 3);
+    const bar = findByClass(content(modal), 'panda-zap-result-progress')[0];
+    const progressText = (): FakeEl | undefined =>
+      findByClass(content(modal), 'panda-zap-result-item')[0]?.children.find(
+        (el) => el.getAttr('aria-live') === 'polite'
+      );
+    const textEl = progressText();
+    expect(bar?.getAttr('value')).toBe('1');
+    expect(bar?.getAttr('max')).toBe('3');
+    expect(textEl?.textContent).toContain('Processed 1 / 3 cards');
+
+    // The controller throttles intermediate ticks, so let the interval pass.
+    await new Promise((resolve) => window.setTimeout(resolve, 120));
+    progress?.(2, 3);
+    await vi.waitFor(() =>
+      expect(findByClass(content(modal), 'panda-zap-result-progress')[0]?.getAttr('value')).toBe(
+        '2'
+      )
+    );
+
+    expect(findByClass(content(modal), 'panda-zap-result-progress')).toHaveLength(1);
+    expect(findByClass(content(modal), 'panda-zap-result-progress')[0]).toBe(bar);
+    expect(progressText()).toBe(textEl);
+    expect(textEl?.textContent).toContain('Processed 2 / 3 cards');
+
+    release?.({ cards: [] });
+  });
+
+  it('keeps the dialog open when the deletion prompt is declined', async () => {
+    const plugin = pluginStub({
+      context: createSyncContext([], 'mine.md', 'Nothing left here'),
+      singleAnalysis: analysis({ cardsToDelete: [deletion(11)] }),
+    });
+    const confirmSpy = vi.spyOn(ConfirmDeleteModal.prototype, 'confirm').mockResolvedValue(false);
+    const modal = await openModal(plugin);
+    const closeSpy = vi.spyOn(Modal.prototype, 'close');
+
+    clickButton(content(modal), 'Sync to Anki');
+    // Wait for the declined prompt's continuation to settle, not just for the
+    // sync call that never happens.
+    await vi.waitFor(() => expect(confirmSpy).toHaveBeenCalled());
+    await new Promise((resolve) => window.setTimeout(resolve, 0));
+
+    expect(closeSpy).not.toHaveBeenCalled();
+    expect(plugin.syncCardsToAnki).not.toHaveBeenCalled();
+    expect(modal.controller.phase).toBe('ready');
+    expect(findByTagAndText(content(modal), 'button', 'Sync to Anki')).toBeDefined();
+  });
+
   it('closes and reports a note that has nothing to sync', async () => {
     const plugin = pluginStub({ context: createSyncContext([], 'fresh.md', 'No cards at all') });
     const modal = await openModal(plugin);

@@ -1,8 +1,9 @@
-import { PluginSettingTab, App, Setting, Notice } from 'obsidian';
+import { PluginSettingTab, App, Setting, Notice, setIcon } from 'obsidian';
 import type { SettingDefinitionItem, DropdownComponent } from 'obsidian';
 import PandaZapPlugin from '../main';
 import { DEFAULT_SETTINGS, describeConnection } from '../sync/types';
 import { ANKI_CONNECT_VERSION } from '../constants';
+import { ConfirmModal } from './ConfirmModal';
 import {
   ANKI_CONNECT_PORT_MAX,
   ANKI_CONNECT_PORT_MIN,
@@ -24,7 +25,8 @@ type WordSettingKey = 'deckOverrideWord' | 'questionWord' | 'answerWord' | 'imag
 
 const URL_DESCRIPTION = 'The URL where Anki connect is running.';
 const URL_ERROR = 'Enter an http(s) URL or a host such as 127.0.0.1:8765.';
-const PORT_DESCRIPTION = 'The port where Anki connect is running.';
+const PORT_DESCRIPTION =
+  'The port where Anki connect is running. Ignored when the URL above already includes a port.';
 const PORT_ERROR = `Port must be a whole number between ${ANKI_CONNECT_PORT_MIN} and ${ANKI_CONNECT_PORT_MAX}.`;
 const DEFAULT_DECK_DESCRIPTION =
   'Deck used for all cards when note-based deck organization is off.';
@@ -138,6 +140,17 @@ export class PandaZapSettingTab extends PluginSettingTab {
               );
             },
           },
+          {
+            name: 'Deck override word',
+            desc: `Example: ${this.wordValue('deckOverrideWord')}::MyDeck`,
+            render: (setting) =>
+              this.renderWordSetting(
+                setting,
+                'deckOverrideWord',
+                'Deck override word',
+                (w) => `Example: ${w}::MyDeck`
+              ),
+          },
         ],
       },
       {
@@ -153,47 +166,8 @@ export class PandaZapSettingTab extends PluginSettingTab {
       },
       {
         type: 'group',
-        heading: 'Anki connect',
+        heading: 'Card markers',
         items: [
-          {
-            name: 'Restore defaults',
-            desc: 'Restore all settings to default values.',
-            render: (setting) => {
-              setting.addButton((button) =>
-                button.setButtonText('Restore defaults').onClick(() => {
-                  Object.assign(this.plugin.settings, restoreDefaultSettings(this.plugin.settings));
-                  void this.plugin
-                    .saveSettings()
-                    .then(() => {
-                      new Notice('Settings restored to defaults');
-                      this.update();
-                    })
-                    .catch(() => undefined);
-                })
-              );
-            },
-          },
-          {
-            name: 'Anki connect URL',
-            desc: 'The URL where Anki connect is running.',
-            render: (setting) => this.renderAnkiConnectUrlSetting(setting),
-          },
-          {
-            name: 'Anki connect port',
-            desc: PORT_DESCRIPTION,
-            render: (setting) => this.renderAnkiConnectPortSetting(setting),
-          },
-          {
-            name: 'Deck override word',
-            desc: `Example: ${this.wordValue('deckOverrideWord')}::MyDeck`,
-            render: (setting) =>
-              this.renderWordSetting(
-                setting,
-                'deckOverrideWord',
-                'Deck override word',
-                (w) => `Example: ${w}::MyDeck`
-              ),
-          },
           {
             name: 'Question word',
             desc: `Example: ${labels.q}: What is the capital of France?`,
@@ -227,6 +201,22 @@ export class PandaZapSettingTab extends PluginSettingTab {
                 (w) => `Example: ${w}: [[my-image.png]]`
               ),
           },
+        ],
+      },
+      {
+        type: 'group',
+        heading: 'Anki connect',
+        items: [
+          {
+            name: 'Anki connect URL',
+            desc: URL_DESCRIPTION,
+            render: (setting) => this.renderAnkiConnectUrlSetting(setting),
+          },
+          {
+            name: 'Anki connect port',
+            desc: PORT_DESCRIPTION,
+            render: (setting) => this.renderAnkiConnectPortSetting(setting),
+          },
           {
             name: 'Test Anki connection',
             desc: 'Test the connection to Anki connect.',
@@ -238,6 +228,23 @@ export class PandaZapSettingTab extends PluginSettingTab {
                 })
               );
               this.connectionResultEl = setting.settingEl.createDiv('panda-zap-connection-result');
+            },
+          },
+        ],
+      },
+      {
+        type: 'group',
+        heading: 'Reset',
+        items: [
+          {
+            name: 'Restore defaults',
+            desc: 'Restore all settings to default values.',
+            render: (setting) => {
+              setting.addButton((button) =>
+                button.setButtonText('Restore defaults').onClick(() => {
+                  void this.confirmRestoreDefaults();
+                })
+              );
             },
           },
         ],
@@ -563,7 +570,7 @@ export class PandaZapSettingTab extends PluginSettingTab {
 
     resultEl.className = 'panda-zap-connection-result loading';
     const loadingEl = resultEl.createDiv('panda-zap-connection-content');
-    loadingEl.createSpan({ cls: 'panda-zap-connection-icon', text: 'loading' });
+    setIcon(loadingEl.createSpan({ cls: 'panda-zap-connection-icon' }), 'loader');
     loadingEl.createSpan({ cls: 'panda-zap-connection-text', text: 'Testing connection...' });
 
     const state = await this.plugin.testAnkiConnectionStatus();
@@ -571,6 +578,7 @@ export class PandaZapSettingTab extends PluginSettingTab {
     if (state.status === 'ok') {
       resultEl.className = 'panda-zap-connection-result connected';
       const connectedEl = resultEl.createDiv('panda-zap-connection-content');
+      setIcon(connectedEl.createSpan({ cls: 'panda-zap-connection-icon' }), 'check-circle');
       connectedEl.createSpan({ cls: 'panda-zap-connection-text', text: 'Connected' });
       connectedEl.createSpan({
         cls: 'panda-zap-connection-details',
@@ -583,13 +591,38 @@ export class PandaZapSettingTab extends PluginSettingTab {
     const isProtocolIssue = state.status === 'version-too-old' || state.status === 'protocol-error';
     resultEl.className = `panda-zap-connection-result ${isProtocolIssue ? 'error' : 'disconnected'}`;
     const detailsEl = resultEl.createDiv('panda-zap-connection-content');
-    detailsEl.createSpan({
-      cls: 'panda-zap-connection-icon',
-      text: isProtocolIssue ? 'error' : 'disconnected',
-    });
+    setIcon(
+      detailsEl.createSpan({ cls: 'panda-zap-connection-icon' }),
+      isProtocolIssue ? 'alert-circle' : 'x-circle'
+    );
     detailsEl.createSpan({
       cls: 'panda-zap-connection-text',
       text: describeConnection(state, ANKI_CONNECT_VERSION),
     });
+  }
+
+  private async confirmRestoreDefaults(): Promise<void> {
+    const confirmed = await new ConfirmModal(this.app, {
+      title: 'Restore default settings',
+      message:
+        'This resets every Panda Zap setting to its default, including the Anki connect URL and port, decks, note type and marker words.',
+      confirmText: 'Restore defaults',
+      cancelText: 'Cancel',
+    }).confirm();
+    if (!confirmed) return;
+    const previous = { ...this.plugin.settings };
+    Object.assign(this.plugin.settings, restoreDefaultSettings(this.plugin.settings));
+    try {
+      await this.plugin.saveSettings();
+    } catch {
+      // Keep memory and disk in agreement: a reset that was not saved must not
+      // show as applied until Obsidian reopens.
+      Object.assign(this.plugin.settings, previous);
+      new Notice('Could not save the restored settings');
+      return;
+    }
+    new Notice('Settings restored to defaults');
+    this.update();
+    void this.refreshPickerLists(true);
   }
 }

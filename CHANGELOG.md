@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+- Sync dialog: a Close button on the result screen, a failed run is shown in the dialog instead of only a notice, and declining the deletion prompt keeps the analysis open.
+- Settings: the connection test shows status icons, Restore defaults moved to its own group and now asks for confirmation, and settings are grouped by purpose.
+- Accessibility: sync status and progress are announced to screen readers.
+- Fixed: disabled buttons in the dialogs now look disabled.
+- Fixed: the connection test no longer prints the words "loading", "error" or "disconnected" as text.
+- Fixed: the port setting explains that it is ignored when the URL already contains a port.
+
 ## [1.2.0] - 2026-11-07
 - Pick the default deck and note type from dropdowns filled from your Anki collection instead of typing names by hand.
 - Set a deck per note with a `deck:` key in YAML frontmatter. It wins over a first-line `Deck::` override.

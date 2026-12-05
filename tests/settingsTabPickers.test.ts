@@ -4,6 +4,8 @@ const { notices } = vi.hoisted(() => ({ notices: [] as string[] }));
 
 vi.mock('obsidian', () => ({
   App: class {},
+  Modal: class {},
+  setIcon: () => undefined,
   Notice: class {
     constructor(message: string) {
       notices.push(message);
