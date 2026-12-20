@@ -1,8 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { requestUrl } = vi.hoisted(() => ({ requestUrl: vi.fn() }));
+const { requestUrl, arrayBufferToBase64 } = vi.hoisted(() => ({
+  requestUrl: vi.fn(),
+  arrayBufferToBase64: (buffer: ArrayBuffer) => Buffer.from(buffer).toString('base64'),
+}));
 
-vi.mock('obsidian', () => ({ requestUrl }));
+vi.mock('obsidian', () => ({ requestUrl, arrayBufferToBase64 }));
 
 import { downloadImageToBase64 } from '../src/sync/imageUtils';
 

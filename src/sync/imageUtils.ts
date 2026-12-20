@@ -1,4 +1,4 @@
-import { App, TFile, requestUrl } from 'obsidian';
+import { App, TFile, arrayBufferToBase64, requestUrl } from 'obsidian';
 import { stableHash } from './hashUtils';
 import { IMAGE_DOWNLOAD_TIMEOUT_MS, MEDIA_FILENAME_PREFIX } from '../constants';
 import { withTimeout } from './requestTimeout';
@@ -185,15 +185,4 @@ export async function downloadImageToBase64(url: string): Promise<string> {
     if (e instanceof Error) throw e;
     throw errorWithCause(`Failed to download image from ${url}`, e);
   }
-}
-
-function arrayBufferToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  const CHUNK_SIZE = 0x8000;
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK_SIZE));
-  }
-  // AnkiConnect storeMediaFile expects base64 here; this is payload encoding, not obfuscation.
-  return btoa(binary);
 }
