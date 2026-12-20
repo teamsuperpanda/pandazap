@@ -1,7 +1,10 @@
 import { describe, it, expect, vi } from 'vitest';
 
-const { requestUrl } = vi.hoisted(() => ({ requestUrl: vi.fn() }));
-vi.mock('obsidian', () => ({ requestUrl }));
+const { requestUrl, arrayBufferToBase64 } = vi.hoisted(() => ({
+  requestUrl: vi.fn(),
+  arrayBufferToBase64: (buffer: ArrayBuffer) => Buffer.from(buffer).toString('base64'),
+}));
+vi.mock('obsidian', () => ({ requestUrl, arrayBufferToBase64 }));
 
 import {
   downloadImageToBase64,
@@ -147,7 +150,7 @@ describe('downloadImageToBase64', () => {
 
       const result = await downloadImageToBase64('https://example.com/image.png');
 
-      expect(result).toBe(btoa('image'));
+      expect(result).toBe(Buffer.from('image').toString('base64'));
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
