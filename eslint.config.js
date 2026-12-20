@@ -64,6 +64,14 @@ export default defineConfig([
     },
   },
   {
+    files: ['src/sync/CardExtractor.ts'],
+    rules: {
+      // Obsidian 1.16 deprecates Node#instanceOf, but minAppVersion stays below
+      // 1.16, where native instanceof is not cross-window safe.
+      '@typescript-eslint/no-deprecated': ['warn', { allow: ['instanceOf'] }],
+    },
+  },
+  {
     ignores: ['main.js', 'lib/', 'node_modules/'],
   },
 ]);
