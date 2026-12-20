@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3.1] - 2026-12-20
+- Updated development dependencies to their latest compatible releases.
+- Security advisories for Vite and minimatch no longer affect the dependency tree.
+- Images are now encoded with Obsidian's built-in base64 helper instead of a local copy, clearing the base64 scanner warning.
+
 ## [1.3.0] - 2026-12-05
 Happy holidays!
 - Sync dialog: a Close button on the result screen, a failed run is shown in the dialog instead of only a notice, and declining the deletion prompt keeps the analysis open.
