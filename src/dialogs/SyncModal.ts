@@ -419,9 +419,9 @@ export class SyncModal extends Modal {
         text: `Failed to delete notes: ${result.deletion.reason ?? 'Unknown error'}`,
       });
     }
-    if (result.withheldDeletionIds?.length) {
+    for (const message of describeWithheldDeletions(result)) {
       const item = resultsList.createDiv('panda-zap-result-item');
-      item.createSpan({ text: describeWithheldDeletions(result.withheldDeletionIds.length) });
+      item.createSpan({ text: message });
     }
 
     if (skipped.length > 0) {
@@ -439,7 +439,10 @@ export class SyncModal extends Modal {
     }
 
     // Show deletion details if deletions were actually performed
-    const withheldIds = new Set(result.withheldDeletionIds);
+    const withheldIds = new Set([
+      ...(result.withheldDeletionIds ?? []),
+      ...(result.ambiguousDeletionIds ?? []),
+    ]);
     const cardsToDelete = (this.controller.analysis?.cardsToDelete ?? []).filter(
       ({ existingCardId }) => existingCardId === undefined || !withheldIds.has(existingCardId)
     );
