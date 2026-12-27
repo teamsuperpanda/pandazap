@@ -6,6 +6,12 @@ export interface AnkiCard {
   image?: string;
 }
 
+/** Content-derived filename and the exact base64 bytes to upload under it. */
+export interface PreparedMedia {
+  filename: string;
+  data: string;
+}
+
 /** Shape of a single note returned by Anki Connect's notesInfo action */
 export interface AnkiNoteInfo {
   /** Numeric note ID, as Anki Connect returns it. */

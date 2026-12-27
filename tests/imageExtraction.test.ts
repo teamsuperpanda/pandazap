@@ -35,6 +35,31 @@ I: ![Alt text](path/to/image.jpg)`;
     expect(cards[0].image).toBe('path/to/image.jpg');
   });
 
+  it.each([
+    ['![Map](maps/overview (revised).png "Campus map")', 'maps/overview (revised).png'],
+    ["See ![Map](maps/overview (revised).png 'Campus map') below", 'maps/overview (revised).png'],
+    ['![Map](<maps/overview (revised).png>)', 'maps/overview (revised).png'],
+  ])('extracts the destination from %s', (image, expectedPath) => {
+    const cards = extractQACardsFromText(`Q: Which map?\nA: Campus\nI: ${image}`, settings);
+    expect(cards).toHaveLength(1);
+    expect(cards[0].image).toBe(expectedPath);
+  });
+
+  it('continues extracting cards after an unfinished Markdown image with a long path', () => {
+    const unfinishedImage =
+      '![Campus map](attachments/fieldwork/spring orientation/visitor resources/printed maps/north campus pedestrian routes.png';
+    const started = performance.now();
+    const cards = extractQACardsFromText(
+      `Q: Which map?\nA: Campus\nI: ${unfinishedImage}\n\nQ: Which building? A: Library`,
+      settings
+    );
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(cards).toEqual([
+      { question: 'Which map?', answer: 'Campus', image: unfinishedImage },
+      { question: 'Which building?', answer: 'Library' },
+    ]);
+  });
+
   it('should extract image from I: tag with raw path', () => {
     const text = `Q: Question
 A: Answer

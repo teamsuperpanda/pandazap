@@ -1,3 +1,5 @@
+import { createHash } from 'crypto';
+
 /**
  * Stateful stand-in for AnkiConnect, shared by the rename and media tests. It
  * answers the actions those flows use and keeps notes, cards and media in
@@ -24,6 +26,8 @@ export interface FakeAnkiState {
   notes: FakeNote[];
   cards: FakeCard[];
   media: string[];
+  /** Base64 contents of media files written or seeded by a test. */
+  mediaContents: Map<string, string>;
   /** Names returned by deckNames and modelNames, for the settings pickers. */
   decks: string[];
   models: string[];
@@ -31,6 +35,8 @@ export interface FakeAnkiState {
   failActions: Set<string>;
   /** Fails findNotes whose query matches, to poison a single migration. */
   failFindNotes?: (query: string) => boolean;
+  /** Simulates changes made in Anki while a media upload is in flight. */
+  onStoreMediaFile?: () => void;
   requests: Array<{ action: string; params?: Record<string, unknown> }>;
 }
 
@@ -68,9 +74,14 @@ function decksOf(state: FakeAnkiState, note: FakeNote): string[] {
     .map((card) => card.deckName);
 }
 
-/** Anki's `deck:"X"` matches X and its subdecks. */
-function isInDeck(deckName: string, query: string): boolean {
-  return deckName === query || deckName.startsWith(`${query}::`);
+/** Anki treats bare * and _ as wildcards even inside a quoted tag or deck. */
+function searchGlob(value: string, wildcard: string, suffix: string): RegExp {
+  const pattern = value.replace(/\\[\s\S]|[\s\S]/g, (token) => {
+    if (token === '*') return `${wildcard}*`;
+    if (token === '_') return wildcard;
+    return token.replace(/^\\(?=.)/, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  });
+  return new RegExp(`^${pattern}${suffix}`, 'iu');
 }
 
 export function installFakeAnki(
@@ -81,6 +92,7 @@ export function installFakeAnki(
     notes: initial.notes ?? [],
     cards: initial.cards ?? [],
     media: initial.media ?? [],
+    mediaContents: new Map(),
     decks: initial.decks ?? ['Default'],
     models: initial.models ?? ['Basic'],
     failActions: new Set(),
@@ -107,24 +119,22 @@ export function installFakeAnki(
       case 'findNotes': {
         const query = stringParam(request.params, 'query');
         if (state.failFindNotes?.(query)) throw new Error('findNotes failed');
-        // Tag, deck and quoted text filters are honoured, so an over-broad
-        // legacy query fails the tests instead of passing unnoticed.
-        const tags = query
-          .split(/\s+/)
-          .filter((token) => token.startsWith('tag:'))
-          .map((token) => token.slice(4));
-        // The deck argument is quoted too, so remove it before reading the
-        // quoted full-text terms.
-        const deckMatch = query.match(/deck:"([^"]*)"/);
-        const deck = deckMatch?.[1];
-        const textQuery = deckMatch ? query.replace(deckMatch[0], '') : query;
-        const matches: string[] = textQuery.match(/"[^"]*"/g) ?? [];
-        const quoted = matches.map((token) => token.slice(1, -1));
+        const tags: RegExp[] = [];
+        let deck: RegExp | undefined;
+        const quoted: string[] = [];
+        for (const [, key, quotedValue, bareValue] of query.matchAll(
+          /(?:(tag|deck):)?(?:"((?:\\.|[^"\\])*)"|([^\s"()]+))/g
+        )) {
+          const value = quotedValue ?? bareValue;
+          if (key === 'tag') tags.push(searchGlob(value, '\\S', '(?:::|$)'));
+          else if (key === 'deck') deck = searchGlob(value, '.', '(?:::|$)');
+          else if (quotedValue !== undefined) quoted.push(quotedValue);
+        }
         return ok(
           state.notes
-            .filter((note) => tags.every((tag) => note.tags.includes(tag)))
+            .filter((note) => tags.every((tag) => note.tags.some((name) => tag.test(name))))
             .filter((note) => quoted.every((text) => noteText(note).includes(text)))
-            .filter((note) => !deck || decksOf(state, note).some((name) => isInDeck(name, deck)))
+            .filter((note) => !deck || decksOf(state, note).some((name) => deck?.test(name)))
             .map((note) => note.noteId)
         );
       }
@@ -168,6 +178,29 @@ export function installFakeAnki(
           .replace(/\*/g, '.*');
         const matcher = new RegExp(`^${pattern}$`);
         return ok(state.media.filter((name) => matcher.test(name)));
+      }
+      case 'storeMediaFile': {
+        const filename = stringParam(request.params, 'filename');
+        const data = stringParam(request.params, 'data');
+        const deleteExisting = request.params?.deleteExisting !== false;
+        let actual = filename;
+        if (state.media.includes(filename) && !deleteExisting) {
+          const existing = state.mediaContents.get(filename);
+          if (existing !== data) {
+            // Anki appends a hash of the new bytes instead of replacing the file.
+            const dot = filename.lastIndexOf('.');
+            const stem = dot > 0 ? filename.slice(0, dot) : filename;
+            const extension = dot > 0 ? filename.slice(dot) : '';
+            const sha1 = createHash('sha1').update(Buffer.from(data, 'base64')).digest('hex');
+            actual = `${stem}-${sha1}${extension}`;
+          }
+        } else if (deleteExisting && !state.media.includes(filename)) {
+          state.media.push(filename);
+        }
+        if (!state.media.includes(actual)) state.media.push(actual);
+        state.mediaContents.set(actual, data);
+        state.onStoreMediaFile?.();
+        return ok(actual);
       }
       case 'deleteMediaFile': {
         const filename = stringParam(request.params, 'filename');
