@@ -120,6 +120,7 @@ import {
 } from '../src/sync/types';
 import { SYNC_ON_SAVE_DEBOUNCE_MS } from '../src/constants';
 import { installFakeAnki, type FakeAnkiState } from './fakeAnki';
+import { deletionCandidate as deletion } from './deletionCandidate';
 
 /** The abort token a sync run is given; the cast keeps the nested matcher typed. */
 const expectedAbort = expect.objectContaining({ cancelled: false }) as SyncRunOptions['abort'];
@@ -374,13 +375,7 @@ describe('sync current note command', () => {
       analyzeSyncOperation: vi.fn().mockResolvedValue({
         cardsToAdd: [],
         cardsToUpdate: [],
-        cardsToDelete: [
-          {
-            card: { question: 'Old', answer: '' },
-            deckName: 'note',
-            existingCardId: 1,
-          },
-        ],
+        cardsToDelete: [deletion(1, 'note.md')],
         cardsInConflict: [],
         totalCards: 1,
       }),
@@ -398,7 +393,7 @@ describe('sync current note command', () => {
       'note.md',
       'Q: Q\nA: A',
       true,
-      [1],
+      [deletion(1, 'note.md')],
       true,
       expect.objectContaining({ abort: expectedAbort })
     );
@@ -410,13 +405,7 @@ describe('sync current note command', () => {
       analyzeSyncOperation: vi.fn().mockResolvedValue({
         cardsToAdd: [],
         cardsToUpdate: [],
-        cardsToDelete: [
-          {
-            card: { question: 'Old', answer: '' },
-            deckName: 'note',
-            existingCardId: 1,
-          },
-        ],
+        cardsToDelete: [deletion(1, 'note.md')],
         cardsInConflict: [],
         totalCards: 1,
       }),
@@ -478,14 +467,7 @@ describe('sync current note command', () => {
         cardsToAdd: [],
         cardsToUpdate: [],
         cardsInConflict: [],
-        cardsToDelete: [
-          {
-            card: { question: 'Old', answer: '' },
-            deckName: 'note',
-            existingCardId: 1,
-            externallyEdited: true,
-          },
-        ],
+        cardsToDelete: [deletion(1, 'note.md', true)],
         totalCards: 1,
       }),
     });
@@ -581,34 +563,46 @@ describe('file menu sync entry', () => {
     expect(openSyncModal).not.toHaveBeenCalled();
   });
 
-  it('stops a direct batch when one of its notes is deleted mid-run', async () => {
-    const harness = await createHarness({ 'one.md': 'Q: Q\nA: A', 'two.md': 'Q: Q2\nA: A2' });
-    let runs = 0;
-    const connector = stubConnector({
-      analyzeSyncOperation: vi.fn().mockResolvedValue({
-        cardsToAdd: [],
-        cardsToUpdate: [],
-        cardsToDelete: [],
-        cardsInConflict: [],
-        totalCards: 1,
-      }),
-      syncCards: vi.fn(async () => {
-        runs += 1;
-        if (runs === 1) harness.vaultHandlers.get('delete')?.(harness.file('two.md'));
-        return { cards: [] };
-      }),
-    });
-    useConnector(harness.plugin, connector);
-    harness.selectFiles(harness.file('one.md'), harness.file('two.md'));
-    const { entries, menu } = createMenu();
+  it.each([undefined, 1])(
+    'stops a direct batch when a note is deleted mid-run (stale: %s)',
+    async (staleCount) => {
+      const harness = await createHarness({ 'one.md': 'Q: Q\nA: A', 'two.md': 'Q: Q2\nA: A2' });
+      let runs = 0;
+      const connector = stubConnector({
+        analyzeSyncOperation: vi.fn().mockResolvedValue({
+          cardsToAdd: [],
+          cardsToUpdate: [],
+          cardsToDelete: [],
+          cardsInConflict: [],
+          totalCards: 1,
+        }),
+        syncCards: vi.fn(async () => {
+          runs += 1;
+          if (runs === 1) harness.vaultHandlers.get('delete')?.(harness.file('two.md'));
+          return {
+            cards: [],
+            ...(staleCount ? { deletion: { deletedCount: 0, failed: false, staleCount } } : {}),
+          };
+        }),
+      });
+      useConnector(harness.plugin, connector);
+      harness.selectFiles(harness.file('one.md'), harness.file('two.md'));
+      const { entries, menu } = createMenu();
 
-    harness.workspaceHandlers.get('file-menu')?.(menu, harness.file('one.md'));
-    entries[0].onClick?.();
+      harness.workspaceHandlers.get('file-menu')?.(menu, harness.file('one.md'));
+      entries[0].onClick?.();
 
-    await vi.waitFor(() => expect(notices).toContain('Sync cancelled'));
-    expect(connector.syncCards).toHaveBeenCalledTimes(1);
-    expect(connector.syncCards.mock.calls[0][1]).toBe('one.md');
-  });
+      await vi.waitFor(() =>
+        expect(notices).toContain(
+          staleCount
+            ? 'Sync cancelled. 1 Anki note no longer matches the deletion preview. Preview and confirm again before deleting.'
+            : 'Sync cancelled'
+        )
+      );
+      expect(connector.syncCards).toHaveBeenCalledTimes(1);
+      expect(connector.syncCards.mock.calls[0][1]).toBe('one.md');
+    }
+  );
 
   it('confirms aggregated deletions once before a multi-note sync', async () => {
     const harness = await createHarness({ 'one.md': 'Q: Q\nA: A', 'two.md': 'Q: Q2\nA: A2' });
@@ -616,13 +610,7 @@ describe('file menu sync entry', () => {
       analyzeSyncOperation: vi.fn(async (_cards: unknown, notePath: string) => ({
         cardsToAdd: [],
         cardsToUpdate: [],
-        cardsToDelete: [
-          {
-            card: { question: 'Old', answer: '' },
-            deckName: 'x',
-            existingCardId: notePath === 'one.md' ? 11 : 22,
-          },
-        ],
+        cardsToDelete: [deletion(notePath === 'one.md' ? 11 : 22, notePath)],
         cardsInConflict: [],
         totalCards: 1,
       })),
@@ -638,11 +626,89 @@ describe('file menu sync entry', () => {
     expect(openSyncModal).not.toHaveBeenCalled();
     expect(confirmOptions).toHaveLength(1);
     expect(confirmOptions[0].message).toContain('2 cards from 2 notes');
-    expect(confirmOptions[0].items).toEqual(['one (1)', 'two (1)']);
+    expect(confirmOptions[0].items).toEqual([
+      'one: Q: Removed question / A: Removed answer',
+      'two: Q: Removed question / A: Removed answer',
+    ]);
     expect(connector.syncCards.mock.calls[0][3]).toBe(true);
-    expect(connector.syncCards.mock.calls[0][4]).toEqual([11]);
+    expect(connector.syncCards.mock.calls[0][4]).toEqual([deletion(11, 'one.md')]);
     expect(connector.syncCards.mock.calls[1][3]).toBe(true);
-    expect(connector.syncCards.mock.calls[1][4]).toEqual([22]);
+    expect(connector.syncCards.mock.calls[1][4]).toEqual([deletion(22, 'two.md')]);
+  });
+
+  it('deletes only unchanged confirmed notes and previews refreshed fields on a direct retry', async () => {
+    const harness = await createHarness({ 'one.md': 'Q: One\nA: A', 'two.md': '# Emptied' });
+    useSettings(harness.plugin, { useNoteBased: false, defaultDeck: 'Default' });
+    const anki = installFakeAnki(requestUrl, {
+      notes: [
+        {
+          noteId: 1,
+          front: 'One',
+          back: 'A',
+          tags: ['panda-zap', sourceTag('one.md')],
+          cards: [10],
+        },
+        {
+          noteId: 2,
+          front: 'Removed',
+          back: 'B',
+          tags: ['panda-zap', sourceTag('one.md')],
+          cards: [20],
+        },
+        {
+          noteId: 3,
+          front: 'Removed',
+          back: 'C',
+          tags: ['panda-zap', sourceTag('two.md')],
+          cards: [30],
+        },
+        {
+          noteId: 4,
+          front: 'Also removed',
+          back: 'D',
+          tags: ['panda-zap', sourceTag('two.md')],
+          cards: [40],
+        },
+      ],
+      cards: [
+        { cardId: 10, note: 1, deckName: 'Default' },
+        { cardId: 20, note: 2, deckName: 'Default' },
+        { cardId: 30, note: 3, deckName: 'Default' },
+        { cardId: 40, note: 4, deckName: 'Default' },
+      ],
+    });
+    const confirmation = deferred<void>();
+    confirmGate.promise = confirmation.promise;
+    harness.selectFiles(harness.file('one.md'), harness.file('two.md'));
+    const { entries, menu } = createMenu();
+    harness.workspaceHandlers.get('file-menu')?.(menu, harness.file('one.md'));
+
+    entries[0].onClick?.();
+    await vi.waitFor(() => expect(confirmOptions[0]?.message).toContain('3 cards from 2 notes'));
+    expect(confirmOptions[0].items).toContain('two: Q: Also removed / A: D');
+    anki.cards[1].deckName = 'Manual deck';
+    anki.notes[3].back = 'Edited in Anki';
+    confirmation.resolve();
+
+    await vi.waitFor(() =>
+      expect(notices).toContainEqual(
+        expect.stringContaining('Preview and confirm again before deleting.')
+      )
+    );
+    expect(notices[notices.length - 1]).toContain('1 deleted');
+    expect(
+      anki.requests
+        .filter(({ action }) => action === 'deleteNotes')
+        .map(({ params }) => params?.notes)
+    ).toEqual([[3]]);
+    expect(anki.notes.map(({ noteId }) => noteId)).toEqual([1, 2, 4]);
+
+    confirmGate.promise = null;
+    entries[0].onClick?.();
+    await vi.waitFor(() =>
+      expect(confirmOptions[1]?.items).toEqual(['two: Q: Also removed / A: Edited in Anki'])
+    );
+    await vi.waitFor(() => expect(anki.notes.map(({ noteId }) => noteId)).toEqual([1, 2]));
   });
 
   it('does not add an entry for a non-Markdown file', async () => {

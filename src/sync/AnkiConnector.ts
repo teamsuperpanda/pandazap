@@ -4,6 +4,7 @@ import {
   PandaZapSettings,
   SyncAnalysis,
   CardSyncInfo,
+  DeletionCandidate,
   AnkiNoteInfo,
   AnkiCardInfo,
   NoteCacheEntry,
@@ -220,14 +221,13 @@ export class AnkiConnector {
     if (notePath) {
       const extractedQuestions = new Set(cards.map((c) => normalizeField(c.question || '')));
 
-      const findNotes = async (query: string): Promise<number[]> => {
-        return parseNoteIds(await this.ankiConnectRequest('findNotes', { query }));
-      };
-
       const tagsInPlay =
         cards.length === 0
           ? [sourceTag(notePath)]
           : this.eligibleTags(notePath, deckName, noteContent);
+      const client = this.clientForCurrentEndpoint();
+      const endpoint = this.clientEndpoint;
+      const ownership = new Map<string, { query: string; ids: Set<number> }>();
       const noteIds = new Set<number>();
       for (const tag of tagsInPlay) {
         // An emptied note may have lost its `Deck::` line or had the default deck
@@ -238,31 +238,40 @@ export class AnkiConnector {
           cards.length === 0
             ? `tag:${PLUGIN_TAG} tag:${tag}`
             : `deck:"${deckName}" tag:${PLUGIN_TAG} tag:${tag}`;
-        for (const noteId of await findNotes(query)) noteIds.add(noteId);
+        const ids = await client.request('findNotes', { query }, { parse: parseNoteIds });
+        ownership.set(tag, { query, ids: new Set(ids) });
+        for (const noteId of ids) noteIds.add(noteId);
       }
 
       if (noteIds.size > 0) {
-        const notesInfo = parseNotesInfo(
-          await this.ankiConnectRequest('notesInfo', { notes: [...noteIds] })
+        const notesInfo = await client.request(
+          'notesInfo',
+          { notes: [...noteIds] },
+          { parse: parseNotesInfo }
         );
 
         for (const ni of notesInfo) {
-          try {
-            if (!ni.tags?.some((tag) => tagsInPlay.includes(tag))) continue;
-            const front = ni.fields?.Front?.value?.trim() ?? '';
-            const back = ni.fields?.Back?.value?.trim() ?? '';
-            if (front && !extractedQuestions.has(normalizeField(front))) {
-              const delCard = { question: front, answer: back };
-              analysis.cardsToDelete.push({
-                card: delCard,
-                deckName,
-                existingCardId: ni.noteId,
-                externallyEdited: this.isExternallyEdited(ni, front, back),
-              });
-            }
-          } catch (e: unknown) {
-            console.warn('PandaZap: error processing note for deletion', e);
-          }
+          if (!ni.tags?.includes(PLUGIN_TAG)) continue;
+          const owner = tagsInPlay
+            .filter((tag) => ni.tags?.includes(tag))
+            .map((tag) => ownership.get(tag))
+            .find((entry) => entry?.ids.has(ni.noteId));
+          if (!owner) continue;
+          const front = ni.fields.Front?.value.trim() ?? '';
+          const back = ni.fields.Back?.value.trim() ?? '';
+          if (!front || extractedQuestions.has(normalizeField(front))) continue;
+          analysis.cardsToDelete.push({
+            card: { question: front, answer: back },
+            deckName,
+            notePath,
+            existingCardId: ni.noteId,
+            externallyEdited: this.isExternallyEdited(ni, front, back),
+            snapshot: Object.freeze({
+              endpoint,
+              ownershipQuery: owner.query,
+              noteState: deletionNoteState(ni),
+            }),
+          });
         }
       }
     }
@@ -285,7 +294,7 @@ export class AnkiConnector {
     notePath?: string,
     noteContent?: string,
     deleteConfirmed: boolean = false,
-    confirmedDeletionIds?: readonly number[],
+    confirmedDeletions?: readonly DeletionCandidate[],
     skipConnectionTest: boolean = false,
     runOptions?: SyncRunOptions
   ): Promise<SyncResult> {
@@ -409,29 +418,70 @@ export class AnkiConnector {
 
     // A cancellation stops before a delete that has not started. Notes deleted
     // by an earlier note in a batch keep their result.
-    if (deleteConfirmed && notePath && !isCancelled()) {
+    if (deleteConfirmed && notePath && confirmedDeletions?.length && !isCancelled()) {
       try {
-        const toDelete = confirmedDeletionIds
-          ? [...new Set(confirmedDeletionIds)]
-          : (
-              await this.analyzeSyncOperation(cards, notePath, noteContent, skipConnectionTest)
-            ).cardsToDelete
-              .map((d) => d.existingCardId)
-              .filter((id): id is number => id !== undefined);
-        if (toDelete.length > 0) {
-          parseNullResult(
-            await this.ankiConnectRequest('deleteNotes', { notes: toDelete }),
-            'delete result'
+        const client = this.clientForCurrentEndpoint();
+        const endpoint = this.clientEndpoint;
+        const deletions = new Map(confirmedDeletions.map((d) => [d.existingCardId, d]));
+        const matching = await this.revalidateDeletions(client, endpoint, notePath, deletions);
+        if (isCancelled()) return result;
+        const staleCount = deletions.size - matching.length;
+        result.deletion = {
+          deletedCount: 0,
+          failed: false,
+          ...(staleCount > 0 ? { staleCount } : {}),
+        };
+        if (matching.length > 0) {
+          // Do not retry a delete using the now-stale result of this read.
+          await client.request(
+            'deleteNotes',
+            { notes: matching },
+            { idempotent: false, parse: (value) => parseNullResult(value, 'delete result') }
           );
-          result.deletion = { deletedCount: toDelete.length, failed: false };
+          result.deletion.deletedCount = matching.length;
+          result.deletion.deletedIds = matching;
         }
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Unknown error';
-        result.deletion = { deletedCount: 0, failed: true, reason: msg };
+        result.deletion = { ...result.deletion, deletedCount: 0, failed: true, reason: msg };
       }
     }
 
     return result;
+  }
+
+  private async revalidateDeletions(
+    client: AnkiConnectClient,
+    endpoint: string,
+    notePath: string,
+    deletions: ReadonlyMap<number, DeletionCandidate>
+  ): Promise<number[]> {
+    const ownership = new Map<string, Set<number>>();
+    for (const { notePath: owner, snapshot } of deletions.values()) {
+      if (owner !== notePath || snapshot.endpoint !== endpoint) continue;
+      const query = snapshot.ownershipQuery;
+      if (!ownership.has(query)) {
+        const ids = await client.request('findNotes', { query }, { parse: parseNoteIds });
+        ownership.set(query, new Set(ids));
+      }
+    }
+    if (ownership.size === 0) return [];
+
+    // Read the confirmed IDs, not the cache or any newly discovered deletions.
+    const freshNotes = await client.request(
+      'notesInfo',
+      { notes: [...deletions.keys()] },
+      { parse: parseNotesInfo }
+    );
+    const freshById = new Map(freshNotes.map((note) => [note.noteId, note]));
+    return [...deletions].flatMap(([id, { notePath: owner, snapshot }]) => {
+      const note = freshById.get(id);
+      const stillOwned =
+        owner === notePath &&
+        snapshot.endpoint === endpoint &&
+        ownership.get(snapshot.ownershipQuery)?.has(id);
+      return note && stillOwned && deletionNoteState(note) === snapshot.noteState ? [id] : [];
+    });
   }
 
   private async updateExistingCard(
@@ -981,6 +1031,17 @@ export class AnkiConnector {
   ): Promise<unknown> {
     return this.clientForCurrentEndpoint().request(action, params);
   }
+}
+
+/** Compare exact values; normalization could hide an edit made after preview. */
+function deletionNoteState(note: AnkiNoteInfo): string {
+  return JSON.stringify([
+    Object.keys(note.fields)
+      .sort()
+      .map((name) => [name, note.fields[name]?.value]),
+    [...(note.tags ?? [])].sort(),
+    [...(note.cards ?? [])].sort(),
+  ]);
 }
 
 /** Settings that change which notes a cached deck lookup would return. */

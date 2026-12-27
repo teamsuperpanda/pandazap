@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { FakeEl, findByClass, findByTagAndText, textOf } from './fakeDom';
+import { deletionCandidate as deletion } from './deletionCandidate';
 
 const { notices } = vi.hoisted(() => ({ notices: [] as string[] }));
 
@@ -55,16 +56,6 @@ function analysis(overrides: Partial<SyncAnalysis> = {}): SyncAnalysis {
 
 function card(question: string): CardSyncInfo {
   return { card: { question, answer: 'Answer' }, deckName: 'Default' };
-}
-
-function deletion(id: number, notePath?: string, externallyEdited = false): CardSyncInfo {
-  return {
-    card: { question: 'Removed question', answer: 'Removed answer' },
-    deckName: 'Default',
-    existingCardId: id,
-    notePath,
-    externallyEdited,
-  };
 }
 
 interface PluginStubOptions {
@@ -217,7 +208,7 @@ describe('SyncModal view', () => {
     expect(plugin.syncCardsToAnki).toHaveBeenCalledWith(
       true,
       context,
-      [11],
+      [deletion(11)],
       expect.objectContaining({
         abort: expect.objectContaining({ cancelled: false }) as SyncRunOptions['abort'],
         onProgress: expect.any(Function) as SyncRunOptions['onProgress'],
@@ -320,6 +311,32 @@ describe('SyncModal view', () => {
     expect(plugin.syncCardsToAnki).not.toHaveBeenCalled();
     expect(modal.controller.phase).toBe('ready');
     expect(findByTagAndText(content(modal), 'button', 'Sync to Anki')).toBeDefined();
+  });
+
+  it('shows only actual deletions and offers a fresh preview for the rest', async () => {
+    const changed = deletion(11);
+    const removed = deletion(12);
+    const plugin = pluginStub({
+      singleAnalysis: analysis({ cardsToDelete: [changed, removed] }),
+    });
+    plugin.syncCardsToAnki.mockResolvedValue({
+      cards: [],
+      deletion: { deletedCount: 1, deletedIds: [12], failed: false, staleCount: 1 },
+    });
+    vi.spyOn(ConfirmDeleteModal.prototype, 'confirm').mockResolvedValue(true);
+    const preview = vi.spyOn(PreviewModal.prototype, 'open');
+    const modal = await openModal(plugin);
+
+    clickButton(content(modal), 'Sync to Anki');
+    await vi.waitFor(() => expect(modal.controller.phase).toBe('done'));
+    expect(textOf(content(modal))).toContain('1 Anki note no longer matches the deletion preview.');
+    expect(textOf(content(modal))).toContain('Deleted: Removed question (id: 12)');
+    expect(textOf(content(modal))).not.toContain('id: 11');
+
+    plugin.analyzeSyncOperation.mockResolvedValue(analysis({ cardsToDelete: [changed] }));
+    clickButton(content(modal), 'Refresh preview');
+    await vi.waitFor(() => expect(preview).toHaveBeenCalledTimes(1));
+    expect(modal.controller.analysis?.cardsToDelete).toEqual([changed]);
   });
 
   it('closes and reports a note that has nothing to sync', async () => {

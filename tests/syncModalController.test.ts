@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   SyncModalController,
+  type BatchSyncRequest,
+  type SingleSyncRequest,
   type SyncModalOperations,
   type SyncPhase,
 } from '../src/dialogs/SyncModalController';
@@ -8,11 +10,11 @@ import {
   createBatchSyncContext,
   createSyncContext,
   type BatchSyncContext,
-  type CardSyncInfo,
   type SyncAnalysis,
   type SyncResult,
   type SyncRunOptions,
 } from '../src/sync/types';
+import { deletionCandidate as deletion } from './deletionCandidate';
 
 function analysis(overrides: Partial<SyncAnalysis> = {}): SyncAnalysis {
   return {
@@ -22,16 +24,6 @@ function analysis(overrides: Partial<SyncAnalysis> = {}): SyncAnalysis {
     cardsInConflict: [],
     totalCards: 0,
     ...overrides,
-  };
-}
-
-function deletion(id: number, notePath?: string, externallyEdited = false): CardSyncInfo {
-  return {
-    card: { question: 'Removed question', answer: 'Removed answer' },
-    deckName: 'Default',
-    existingCardId: id,
-    notePath,
-    externallyEdited,
   };
 }
 
@@ -146,7 +138,7 @@ describe('SyncModalController connection and analysis', () => {
 });
 
 describe('SyncModalController deletion aggregation', () => {
-  it('confirms single-note deletions once and passes their IDs', async () => {
+  it('confirms single-note deletions once and passes their snapshots', async () => {
     const syncSingle = vi.fn().mockResolvedValue({ cards: [] });
     const confirmDeletion = vi.fn().mockResolvedValue(true);
     const controller = createController({
@@ -170,13 +162,9 @@ describe('SyncModalController deletion aggregation', () => {
       editedCount: 1,
     });
     expect(syncSingle).toHaveBeenCalledTimes(1);
-    const request = syncSingle.mock.calls[0][0] as {
-      deleteConfirmed: boolean;
-      confirmedDeletionIds?: readonly string[];
-      runOptions: SyncRunOptions;
-    };
+    const request = syncSingle.mock.calls[0][0] as SingleSyncRequest;
     expect(request.deleteConfirmed).toBe(true);
-    expect(request.confirmedDeletionIds).toEqual([11, 12]);
+    expect(request.confirmedDeletions).toEqual([deletion(11), deletion(12, undefined, true)]);
     expect(outcome.status).toBe('completed');
   });
 
@@ -206,14 +194,11 @@ describe('SyncModalController deletion aggregation', () => {
     const outcome = await controller.runSync();
 
     expect(confirmDeletion).toHaveBeenCalledWith({ count: 2, noteCount: 2, editedCount: 0 });
-    const request = syncBatch.mock.calls[0][0] as {
-      deleteConfirmed: boolean;
-      confirmedDeletionIdsByNote?: ReadonlyMap<string, readonly string[]>;
-    };
+    const request = syncBatch.mock.calls[0][0] as BatchSyncRequest;
     expect(request.deleteConfirmed).toBe(true);
-    expect([...(request.confirmedDeletionIdsByNote ?? new Map()).entries()]).toEqual([
-      ['one.md', [11]],
-      ['two.md', [12]],
+    expect([...(request.confirmedDeletionsByNote ?? new Map()).entries()]).toEqual([
+      ['one.md', [deletion(11, 'one.md')]],
+      ['two.md', [deletion(12, 'two.md')]],
     ]);
     expect(outcome.status).toBe('completed');
   });

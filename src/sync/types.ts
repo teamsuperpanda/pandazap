@@ -93,14 +93,25 @@ export interface CardSyncInfo {
   existingCardId?: number;
   /** Source note path, set during batch sync to identify which note a card belongs to. */
   notePath?: string;
+}
+
+/** The Anki state and ownership checked when a deletion was proposed. */
+export interface DeletionCandidate extends CardSyncInfo {
+  readonly existingCardId: number;
+  readonly notePath: string;
   /** Deleting this note would discard an edit made directly in Anki. */
-  externallyEdited?: boolean;
+  readonly externallyEdited: boolean;
+  readonly snapshot: {
+    readonly endpoint: string;
+    readonly ownershipQuery: string;
+    readonly noteState: string;
+  };
 }
 
 export interface SyncAnalysis {
   cardsToAdd: CardSyncInfo[];
   cardsToUpdate: CardSyncInfo[];
-  cardsToDelete: CardSyncInfo[];
+  cardsToDelete: DeletionCandidate[];
   /** Existing cards skipped because they changed in Anki (overwrite setting off). */
   cardsInConflict: CardSyncInfo[];
   /**
@@ -134,6 +145,9 @@ export interface SyncDeletionResult {
   deletedCount: number;
   failed: boolean;
   reason?: string;
+  deletedIds?: number[];
+  /** Confirmed notes that no longer match what was previewed. */
+  staleCount?: number;
 }
 
 /** Result of a sync run: one entry per card plus an optional deletion outcome. */
@@ -260,13 +274,18 @@ export function formatSyncCardResult(result: SyncCardResult): string {
 export function formatSyncResult(result: SyncResult): string[] {
   const lines = result.cards.map((card) => formatSyncCardResult(card));
   if (result.deletion) {
-    lines.push(
-      result.deletion.failed
-        ? `Failed to delete notes: ${result.deletion.reason ?? 'Unknown error'}`
-        : `Deleted ${result.deletion.deletedCount} notes from Anki`
-    );
+    const { failed, reason, deletedCount, staleCount } = result.deletion;
+    if (failed) lines.push(`Failed to delete notes: ${reason ?? 'Unknown error'}`);
+    if (deletedCount > 0) lines.push(`Deleted ${deletedCount} notes from Anki`);
+    if (staleCount) lines.push(describeStaleDeletions(staleCount));
   }
   return lines;
+}
+
+export function describeStaleDeletions(count: number): string {
+  const notes =
+    count === 1 ? '1 Anki note no longer matches' : `${count} Anki notes no longer match`;
+  return `${notes} the deletion preview. Preview and confirm again before deleting.`;
 }
 
 /**
@@ -288,21 +307,23 @@ export function describeSyncResultNotice(
     (card) => card.status === 'skipped-existing' || card.status === 'skipped-identical'
   ).length;
   const conflicts = result.cards.filter((card) => card.status === 'conflict').length;
-  const deleted = result.deletion && !result.deletion.failed ? result.deletion.deletedCount : 0;
+  const deleted = result.deletion?.deletedCount ?? 0;
   const deletionNote = deleted > 0 ? `, ${deleted} deleted` : '';
   const deletionFailedNote = result.deletion?.failed ? '; deletion failed' : '';
+  const staleCount = result.deletion?.staleCount ?? 0;
+  const staleNote = staleCount > 0 ? `. ${describeStaleDeletions(staleCount)}` : '';
   // Reported apart from ordinary skips, so an Anki edit is never hidden in a count.
   const conflictNote = conflicts > 0 ? `, ${conflicts} changed in Anki` : '';
   const summary = `${succeeded} succeeded, ${failed} failed, ${skipped} skipped${conflictNote}`;
 
   if (progress?.cancelled) {
-    return `Cancelled after ${progress.done} of ${progress.total} cards: ${summary}${deletionNote}${deletionFailedNote}`;
+    return `Cancelled after ${progress.done} of ${progress.total} cards: ${summary}${deletionNote}${deletionFailedNote}${staleNote}`;
   }
   if (total > 0 && failed === total) {
-    return `Sync failed: ${failed} of ${total} cards failed${deletionNote}${deletionFailedNote}`;
+    return `Sync failed: ${failed} of ${total} cards failed${deletionNote}${deletionFailedNote}${staleNote}`;
   }
-  if (failed > 0 || result.deletion?.failed) {
-    return `Sync completed with issues: ${summary}${deletionNote}${deletionFailedNote}`;
+  if (failed > 0 || result.deletion?.failed || staleCount > 0) {
+    return `Sync completed with issues: ${summary}${deletionNote}${deletionFailedNote}${staleNote}`;
   }
   return `Sync completed: ${succeeded} succeeded, ${skipped} skipped${conflictNote}${deletionNote}`;
 }

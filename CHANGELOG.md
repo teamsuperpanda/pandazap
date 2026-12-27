@@ -2,6 +2,9 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+- Confirmed deletions are checked again just before syncing them to Anki. Notes that no longer match the preview are kept until you preview and confirm again.
+
 ## [1.3.1] - 2026-12-20
 - Updated development dependencies to their latest compatible releases.
 - Security advisories for Vite and minimatch no longer affect the dependency tree.
