@@ -629,6 +629,7 @@ describe('confirmed batch deletions with overlapping source claims', () => {
       });
       const app = {
         metadataCache: { getFirstLinkpathDest: () => null },
+        vault: { getMarkdownFiles: () => [{ path: firstPath }, { path: secondPath }] },
       } as unknown as ConstructorParameters<typeof AnkiConnector>[1];
       const plugin = createPlugin(new AnkiConnector(DEFAULT_SETTINGS, app) as never);
       const failedSync = createSyncContext(
@@ -650,12 +651,26 @@ describe('confirmed batch deletions with overlapping source claims', () => {
       // ID. Execution must stay safe when notes claim the same Anki note.
       const firstAnalysis = await plugin.analyzeSyncOperation(failedSync);
       const secondAnalysis = await plugin.analyzeSyncOperation(successfulSync);
+      // The colliding legacy tag makes note 11 unknown to either note, so
+      // analysis offers it to neither. Confirm it for both anyway to exercise
+      // the batch guard against overlapping claims from a stale confirmation.
+      expect(firstAnalysis.cardsToDelete).toEqual([]);
+      expect(secondAnalysis.cardsToDelete.map(({ existingCardId }) => existingCardId)).toEqual([
+        22,
+      ]);
       const duplicate22 = secondAnalysis.cardsToDelete.filter(
         (candidate) => candidate.existingCardId === 22
       );
       const confirmed = new Map([
-        [firstPath, Object.freeze(firstAnalysis.cardsToDelete)],
-        [secondPath, Object.freeze([...secondAnalysis.cardsToDelete, ...duplicate22])],
+        [firstPath, Object.freeze([deletion(11, firstPath)])],
+        [
+          secondPath,
+          Object.freeze([
+            deletion(11, secondPath),
+            ...secondAnalysis.cardsToDelete,
+            ...duplicate22,
+          ]),
+        ],
       ]);
 
       const result = await plugin.syncBatchCards(batch, true, confirmed);

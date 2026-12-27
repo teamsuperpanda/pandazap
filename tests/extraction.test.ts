@@ -16,6 +16,7 @@ const defaultSettings: PandaZapSettings = {
   syncOnSave: false,
   overwriteAnkiEdits: false,
   pendingTagMigrations: [],
+  unresolvedLegacyTags: [],
 };
 
 describe('extractQACardsFromText', () => {

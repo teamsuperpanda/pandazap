@@ -25,6 +25,7 @@ import {
   describeSyncResultNotice,
 } from './sync/types';
 import { extractQACardsFromText } from './sync/extractionUtils';
+import { legacySourceTag } from './sync/sourceTags';
 import {
   ANKI_CONNECT_VERSION,
   SYNC_ON_SAVE_DEBOUNCE_MS,
@@ -44,7 +45,11 @@ function hasSelectedFiles(view: unknown): view is FileExplorerSelection {
 
 export default class PandaZapPlugin extends Plugin {
   settings: PandaZapSettings = { ...DEFAULT_SETTINGS, pendingTagMigrations: [] };
-  private ankiConnector: AnkiConnector = new AnkiConnector(this.settings, this.app);
+  private ankiConnector: AnkiConnector = new AnkiConnector(this.settings, this.app, (notePath) => {
+    new Notice(
+      `Panda Zap left Anki cards untouched because their source could not be verified: "${notePath}".`
+    );
+  });
   private cardExtractor: CardExtractor = new CardExtractor();
   private settingsSaveQueue: Promise<void> = Promise.resolve();
   private tagMigrationQueue: Promise<void> = Promise.resolve();
@@ -490,6 +495,7 @@ export default class PandaZapPlugin extends Plugin {
   }
 
   private handleNoteDeleted(notePath: string): void {
+    this.rememberDeletedLegacyTag(notePath);
     const timer = this.silentSyncTimers.get(notePath);
     if (timer !== undefined) {
       window.clearTimeout(timer);
@@ -507,6 +513,26 @@ export default class PandaZapPlugin extends Plugin {
       this.settings.syncOnSave ? 'Panda Zap: idle' : '',
       this.settings.syncOnSave ? 'Sync on save is active' : ''
     );
+  }
+
+  /**
+   * A deleted path no longer blocks its legacy tag as a vault sibling, but
+   * Anki still holds its legacy cards. If another Markdown path normalizes to
+   * the same legacy tag, remember it as unresolved so the survivor cannot claim
+   * those orphaned cards.
+   */
+  private rememberDeletedLegacyTag(notePath: string): void {
+    const tag = legacySourceTag(notePath).toLowerCase();
+    const collisions = this.app.vault
+      .getMarkdownFiles()
+      .some((file) => file.path !== notePath && legacySourceTag(file.path).toLowerCase() === tag);
+    if (!collisions || this.settings.unresolvedLegacyTags.includes(tag)) return;
+    this.settings.unresolvedLegacyTags = [...this.settings.unresolvedLegacyTags, tag];
+    const save = this.saveSettings();
+    this.ankiConnector.updateSettings(this.settings);
+    void save.catch((error: unknown) => {
+      console.warn('PandaZap: could not persist unresolved legacy tag', error);
+    });
   }
 
   /** Coalesces rapid writes to one note into a single silent sync. */
@@ -814,7 +840,15 @@ export default class PandaZapPlugin extends Plugin {
 
       if (result.unresolvedLegacy) {
         // Older legacy cards could not be proven to belong to this note. They
-        // stay in Anki as possible orphans, but that must not block the note.
+        // stay in Anki as possible orphans. Remember the unresolved tag so a
+        // sibling can't claim those cards now that the old path is gone.
+        const unresolvedTag = legacySourceTag(migration.fromPath).toLowerCase();
+        if (!this.settings.unresolvedLegacyTags.includes(unresolvedTag)) {
+          this.settings.unresolvedLegacyTags = [
+            ...this.settings.unresolvedLegacyTags,
+            unresolvedTag,
+          ];
+        }
         new Notice(describeOrphanedLegacy(migration.toPath));
       }
 
@@ -822,7 +856,9 @@ export default class PandaZapPlugin extends Plugin {
         (entry) => entry.fromPath !== migration.fromPath || entry.toPath !== migration.toPath
       );
       try {
-        await this.saveSettings();
+        const save = this.saveSettings();
+        this.ankiConnector.updateSettings(this.settings);
+        await save;
       } catch (error: unknown) {
         // The tags already moved in Anki; a failed save only means the entry is
         // retried after a reload, where it finds nothing left to migrate.
@@ -1089,9 +1125,8 @@ export default class PandaZapPlugin extends Plugin {
                   : undefined,
               }
             : undefined;
-        // A note with no confirmed deletions must receive an explicit empty list.
-        // Passing undefined would let the connector re-analyse and delete notes
-        // the user never saw in the confirmation.
+        // A note with no confirmed deletions must receive an explicit empty list,
+        // so a missing confirmation can never delete a note the user did not see.
         const confirmedDeletions = confirmedDeletionsByNote
           ? (confirmedDeletionsByNote.get(notePath) ?? []).filter(
               (candidate) => !ambiguousIds.has(candidate.existingCardId)

@@ -30,7 +30,7 @@ export function sourceTags(notePath: string): [string, string] {
   return [sourceTag(notePath), legacySourceTag(notePath)];
 }
 
-/** True when truncation keeps every character of the path, so the tag is unique. */
+/** True when the normalized path fits without truncation. Normalization can still collide. */
 export function isLegacySourceTagLossless(notePath: string): boolean {
   return legacyTagBase(notePath).length <= MAX_SOURCE_TAG_LENGTH;
 }
@@ -46,9 +46,9 @@ export interface SourceTagContext {
 }
 
 /**
- * A legacy tag can be truncated before the unique part of a long path. It is
- * therefore only authoritative when the note's path also determines a unique
- * deck. A deck override can place multiple source notes in one shared deck.
+ * Whether legacy lookup is allowed at all. Truncated tags require the
+ * path-derived deck. Even untruncated tags must pass a separate ownership
+ * check, since whitespace and separators can normalize to the same tag.
  */
 export function canUseLegacySourceTag({
   notePath,
@@ -62,8 +62,38 @@ export function canUseLegacySourceTag({
   return Boolean(deckName && deckName === notePathDeck) && !deckOverride;
 }
 
-/** Source tags that may own the note's Anki notes, hashed first. */
+/** Tags to look up before checking ownership, hashed first. */
 export function eligibleSourceTags(context: SourceTagContext): string[] {
   const [hashed, legacy] = sourceTags(context.notePath);
   return canUseLegacySourceTag(context) ? [hashed, legacy] : [hashed];
+}
+
+/**
+ * Source tags are case-insensitive in Anki. A foreign source tag vetoes
+ * ownership, even when the note also carries one of the expected tags. Child
+ * tags under this note's unique hashed tag still belong to it, so a user can
+ * organise its cards in Anki's tag hierarchy without losing ownership.
+ */
+export function sourceTagOwnership(
+  tags: readonly string[] | undefined,
+  [hashed, legacy]: readonly [string, string]
+): 'exact' | 'legacy' | undefined {
+  const normalized = tags?.map((tag) => tag.toLowerCase()) ?? [];
+  const exactTag = hashed.toLowerCase();
+  const legacyTag = legacy.toLowerCase();
+  const childTag = `${exactTag}::`;
+  if (
+    normalized.some(
+      (tag) =>
+        tag.startsWith(SOURCE_TAG_PREFIX) &&
+        tag !== exactTag &&
+        tag !== legacyTag &&
+        !tag.startsWith(childTag)
+    )
+  ) {
+    return undefined;
+  }
+  if (normalized.includes(exactTag)) return 'exact';
+  if (normalized.includes(legacyTag)) return 'legacy';
+  return undefined;
 }

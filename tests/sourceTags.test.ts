@@ -7,11 +7,33 @@ import {
   isLegacySourceTagLossless,
   legacySourceTag,
   sourceTag,
+  sourceTagOwnership,
   sourceTags,
 } from '../src/sync/sourceTags';
 
 const longPath = `${'long-folder/'.repeat(10)}mine.md`;
 const longSibling = `${'long-folder/'.repeat(10)}other.md`;
+
+describe('sourceTagOwnership', () => {
+  it('matches case-insensitively but rejects any foreign source tag', () => {
+    const tags = sourceTags('A B.md');
+    const [exact, legacy] = tags;
+    const foreign = sourceTag('A_B.md').toUpperCase();
+
+    expect(sourceTagOwnership([legacy, exact.toUpperCase()], tags)).toBe('exact');
+    expect(sourceTagOwnership([legacy.toUpperCase()], tags)).toBe('legacy');
+    expect(sourceTagOwnership([legacy, foreign], tags)).toBeUndefined();
+    expect(sourceTagOwnership([exact, legacy, foreign], tags)).toBeUndefined();
+  });
+
+  it('keeps child tags of the unique hashed tag as the note’s own without counting them as a match', () => {
+    const tags = sourceTags('A B.md');
+    const [exact, legacy] = tags;
+
+    expect(sourceTagOwnership([exact, `${exact}::Child`], tags)).toBe('exact');
+    expect(sourceTagOwnership([`${exact}::Child`, `${legacy}::Child`], tags)).toBeUndefined();
+  });
+});
 
 /** Context for a note-based sync into the deck its own path targets. */
 function context(overrides: Partial<Parameters<typeof canUseLegacySourceTag>[0]> = {}) {
