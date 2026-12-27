@@ -31,6 +31,8 @@ export interface FakeAnkiState {
   failActions: Set<string>;
   /** Fails findNotes whose query matches, to poison a single migration. */
   failFindNotes?: (query: string) => boolean;
+  /** Simulates changes made in Anki while a media upload is in flight. */
+  onStoreMediaFile?: () => void;
   requests: Array<{ action: string; params?: Record<string, unknown> }>;
 }
 
@@ -172,6 +174,7 @@ export function installFakeAnki(
       case 'storeMediaFile': {
         const filename = stringParam(request.params, 'filename');
         if (!state.media.includes(filename)) state.media.push(filename);
+        state.onStoreMediaFile?.();
         return ok(filename);
       }
       case 'deleteMediaFile': {

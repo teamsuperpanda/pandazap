@@ -784,6 +784,31 @@ describe('AnkiConnector', () => {
     }
   );
 
+  it('protects an edit made while uploading a replacement image', async () => {
+    const image = localImage();
+    const connector = new AnkiConnector(deckSettings, image.app);
+    const anki = installFakeAnki(requestUrl);
+    expect((await connector.syncCards(imageCards, 'mine.md')).cards[0].status).toBe('added');
+    connector.invalidateCache();
+
+    const note = anki.notes[0];
+    const editedBack = `Edited in Anki<br>${note.back}`;
+    const originalTags = [...note.tags];
+    const [originalFilename] = anki.media;
+    image.replace('replacement image');
+    anki.onStoreMediaFile = () => {
+      note.back = editedBack;
+    };
+
+    expect((await connector.syncCards(imageCards, 'mine.md')).cards[0].status).toBe('conflict');
+    expect(note.back).toBe(editedBack);
+    expect(note.tags).toEqual(originalTags);
+    expect(requests('updateNoteFields')).toHaveLength(0);
+    const [, unusedFilename] = anki.media;
+    expect(unusedFilename).not.toBe(originalFilename);
+    expect(await connector.filterUnreferencedMedia(anki.media)).toEqual([unusedFilename]);
+  });
+
   it('migrates a legacy image reference without rewriting or deleting its path-only file', async () => {
     const connector = new AnkiConnector(deckSettings, localImage().app);
     const legacyFilename = 'pandazap_00000010000002_image.png';

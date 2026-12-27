@@ -334,17 +334,15 @@ export class AnkiConnector {
         }
 
         let finalBack = media ? appendImage(card.answer, media.filename) : card.answer;
-        const current = await this.findFreshExistingCard(card, deckName, notePath, noteContent);
-        const front = (current?.fields.Front?.value ?? '').trim();
-        const back = (current?.fields.Back?.value ?? '').trim();
-        const frontMatches = !!current && fieldsMatch(front, card.question);
-        const identical = imageError === undefined && frontMatches && fieldsMatch(back, finalBack);
-        const protectedEdit =
-          current &&
-          (skipConflicts || !this.settings.overwriteAnkiEdits) &&
-          this.isExternallyEdited(current, front, back);
+        let current = await this.findFreshExistingCard(card, deckName, notePath, noteContent);
+        let comparison = this.compareExistingCard(
+          current,
+          card,
+          imageError === undefined ? finalBack : undefined,
+          skipConflicts
+        );
 
-        if (protectedEdit && !identical) {
+        if (comparison.protectedEdit && !comparison.identical) {
           results.push({ card, status: 'conflict', deckName, reason: 'changed in Anki' });
           continue;
         }
@@ -352,12 +350,14 @@ export class AnkiConnector {
           results.push({ card, status: 'image-failed', reason: imageError });
           continue;
         }
-        if (media && !protectedEdit) {
+        let uploaded = false;
+        if (media && !comparison.protectedEdit) {
           try {
             // An identical note does not need a media write unless its file
             // went missing. Keep the existing ability to restore that file.
-            if (!identical || !(await this.hasMediaFile(media.filename))) {
+            if (!comparison.identical || !(await this.hasMediaFile(media.filename))) {
               finalBack = appendImage(card.answer, await this.uploadImageToAnki(media));
+              uploaded = true;
             }
           } catch (e: unknown) {
             const msg = e instanceof Error ? e.message : 'Unknown error';
@@ -366,14 +366,26 @@ export class AnkiConnector {
           }
         }
 
+        if (uploaded && current) {
+          // A user could edit the card while the upload was in flight. The new
+          // file does not replace its existing media; leave the edited note
+          // untouched and let normal orphan cleanup handle any unused upload.
+          current = await this.readExistingCard(current.noteId);
+          comparison = this.compareExistingCard(current, card, finalBack, skipConflicts);
+          if (comparison.protectedEdit && !comparison.identical) {
+            results.push({ card, status: 'conflict', deckName, reason: 'changed in Anki' });
+            continue;
+          }
+        }
+
         if (current) {
-          if (frontMatches && fieldsMatch(back, finalBack)) {
+          if (comparison.identical) {
             // Record the fingerprint without rewriting fields that already match.
             await this.ensureNoteTags(
               current.noteId,
               current,
               notePath,
-              this.syncTagFor(front, back)
+              this.syncTagFor(comparison.front, comparison.back)
             );
             results.push({ card, status: 'skipped-identical', deckName });
           } else {
@@ -456,13 +468,37 @@ export class AnkiConnector {
     noteContent?: string
   ): Promise<NoteCacheEntry | null> {
     const cached = await this.findExistingCard(card, deckName, notePath, noteContent);
-    if (!cached) return null;
     // Refresh after reading the image but before any media or note writes.
     // The preview may still be holding fields and tags from before an Anki edit.
-    const [fresh] = parseNotesInfo(
-      await this.ankiConnectRequest('notesInfo', { notes: [cached.noteId] })
-    );
+    return cached ? this.readExistingCard(cached.noteId) : null;
+  }
+
+  private async readExistingCard(noteId: number): Promise<NoteCacheEntry | null> {
+    const [fresh] = parseNotesInfo(await this.ankiConnectRequest('notesInfo', { notes: [noteId] }));
     return fresh ? { noteId: fresh.noteId, fields: fresh.fields, raw: fresh } : null;
+  }
+
+  private compareExistingCard(
+    current: NoteCacheEntry | null,
+    card: AnkiCard,
+    expectedBack: string | undefined,
+    skipConflicts: boolean
+  ) {
+    const front = (current?.fields.Front?.value ?? '').trim();
+    const back = (current?.fields.Back?.value ?? '').trim();
+    return {
+      front,
+      back,
+      identical:
+        !!current &&
+        expectedBack !== undefined &&
+        fieldsMatch(front, card.question) &&
+        fieldsMatch(back, expectedBack),
+      protectedEdit:
+        !!current &&
+        (skipConflicts || !this.settings.overwriteAnkiEdits) &&
+        this.isExternallyEdited(current, front, back),
+    };
   }
 
   private async updateExistingCard(
