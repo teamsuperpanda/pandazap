@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { requestUrl, TFileMock } = vi.hoisted(() => ({ requestUrl: vi.fn(), TFileMock: class {} }));
@@ -18,6 +19,7 @@ import {
   type AnkiNoteInfo,
 } from '../src/sync/types';
 import { REQUEST_TIMEOUT_MS, RETRY_BACKOFF_BASE_MS, SYNC_HASH_TAG_PREFIX } from '../src/constants';
+import { sanitizeMediaFilename } from '../src/sync/imageUtils';
 import { installFakeAnki } from './fakeAnki';
 
 const settings = { ...DEFAULT_SETTINGS, useNoteBased: true };
@@ -713,8 +715,16 @@ describe('AnkiConnector', () => {
     expect(replacementFilename).toMatch(/^pandazap_v2_[a-f0-9]{32}_image\.png$/);
     expect(replacementFilename).not.toBe(originalFilename);
     expect(requests('storeMediaFile').map((request) => request.params)).toEqual([
-      { filename: originalFilename, data: Buffer.from('original image').toString('base64') },
-      { filename: replacementFilename, data: Buffer.from('replacement image').toString('base64') },
+      {
+        filename: originalFilename,
+        data: Buffer.from('original image').toString('base64'),
+        deleteExisting: false,
+      },
+      {
+        filename: replacementFilename,
+        data: Buffer.from('replacement image').toString('base64'),
+        deleteExisting: false,
+      },
     ]);
     expect(anki.notes[0].back).toBe(`A<br><img src="${replacementFilename}">`);
     expect(anki.notes[1].back).toBe(originalBack);
@@ -807,6 +817,120 @@ describe('AnkiConnector', () => {
     const [, unusedFilename] = anki.media;
     expect(unusedFilename).not.toBe(originalFilename);
     expect(await connector.filterUnreferencedMedia(anki.media)).toEqual([unusedFilename]);
+  });
+
+  it('reports a conflict when a matched note is deleted while its image uploads', async () => {
+    const image = localImage();
+    const connector = new AnkiConnector(deckSettings, image.app);
+    const anki = installFakeAnki(requestUrl);
+    expect((await connector.syncCards(imageCards, 'mine.md')).cards[0].status).toBe('added');
+    connector.invalidateCache();
+
+    const note = anki.notes[0];
+    image.replace('replacement image');
+    anki.onStoreMediaFile = () => {
+      anki.notes = anki.notes.filter((entry) => entry.noteId !== note.noteId);
+      anki.cards = anki.cards.filter((card) => card.note !== note.noteId);
+    };
+    requestUrl.mockClear();
+
+    const result = await connector.syncCards(imageCards, 'mine.md');
+
+    expect(result.cards).toEqual([
+      {
+        card: imageCards[0],
+        status: 'conflict',
+        deckName: 'Default',
+        reason: 'changed in Anki',
+      },
+    ]);
+    expect(anki.notes).toEqual([]);
+    expect(requests('addNote')).toHaveLength(0);
+    expect(requests('updateNoteFields')).toHaveLength(0);
+  });
+
+  it('protects a legacy note edited while its image uploads without a fingerprint', async () => {
+    const image = localImage();
+    const connector = new AnkiConnector(deckSettings, image.app);
+    const anki = installFakeAnki(requestUrl);
+    expect((await connector.syncCards(imageCards, 'mine.md')).cards[0].status).toBe('added');
+    connector.invalidateCache();
+
+    const note = anki.notes[0];
+    note.tags = note.tags.filter((tag) => !tag.startsWith(SYNC_HASH_TAG_PREFIX));
+    const originalTags = [...note.tags];
+    const editedBack = `Edited in Anki<br>${note.back}`;
+    image.replace('replacement image');
+    anki.onStoreMediaFile = () => {
+      note.back = editedBack;
+    };
+
+    const result = await connector.syncCards(imageCards, 'mine.md');
+
+    expect(result.cards).toEqual([
+      {
+        card: imageCards[0],
+        status: 'conflict',
+        deckName: 'Default',
+        reason: 'changed in Anki',
+      },
+    ]);
+    expect(note.back).toBe(editedBack);
+    expect(note.tags).toEqual(originalTags);
+    expect(requests('updateNoteFields')).toHaveLength(0);
+    expect(requests('updateNoteTags')).toHaveLength(0);
+  });
+
+  it('keeps edited media and uses the actual filename Anki returns for a shared image', async () => {
+    const image = localImage();
+    const connector = new AnkiConnector(deckSettings, image.app);
+    const anki = installFakeAnki(requestUrl);
+    const cards = [
+      { question: 'Q1', answer: 'A1', image: 'image.png' },
+      { question: 'Q2', answer: 'A2', image: 'image.png' },
+    ];
+    expect((await connector.syncCards(cards, 'mine.md')).cards.map((card) => card.status)).toEqual([
+      'added',
+      'added',
+    ]);
+    connector.invalidateCache();
+
+    image.replace('replacement image');
+    const replacementData = Buffer.from('replacement image').toString('base64');
+    const requested = sanitizeMediaFilename(
+      'image.png',
+      'mine.md',
+      'assets/topic/image.png',
+      replacementData
+    );
+    const editedData = Buffer.from('edited in Anki').toString('base64');
+    anki.media.push(requested);
+    anki.mediaContents.set(requested, editedData);
+    requestUrl.mockClear();
+
+    const result = await connector.syncCards(cards, 'mine.md');
+
+    expect(result.cards.map((card) => card.status)).toEqual(['updated', 'updated']);
+    const stores = requests('storeMediaFile');
+    expect(stores).toHaveLength(2);
+    expect(stores.every((request) => request.params?.deleteExisting === false)).toBe(true);
+    const dot = requested.lastIndexOf('.');
+    const sha1 = createHash('sha1').update(Buffer.from(replacementData, 'base64')).digest('hex');
+    const actual = `${requested.slice(0, dot)}-${sha1}${requested.slice(dot)}`;
+    expect(anki.media).toContain(actual);
+    expect(anki.mediaContents.get(requested)).toBe(editedData);
+    for (const note of anki.notes) expect(note.back).toContain(`src="${actual}"`);
+    expect(await connector.filterUnreferencedMedia([requested, actual])).toEqual([requested]);
+
+    connector.invalidateCache();
+    expect((await connector.analyzeSyncOperation(cards, 'mine.md')).cardsToUpdate).toEqual([]);
+    const updatedBefore = requests('updateNoteFields').length;
+    expect((await connector.syncCards(cards, 'mine.md')).cards.map((card) => card.status)).toEqual([
+      'skipped-identical',
+      'skipped-identical',
+    ]);
+    expect(requests('storeMediaFile')).toHaveLength(2);
+    expect(requests('updateNoteFields')).toHaveLength(updatedBefore);
   });
 
   it('migrates a legacy image reference without rewriting or deleting its path-only file', async () => {
