@@ -1,4 +1,5 @@
 import { App } from 'obsidian';
+import { createHash } from 'crypto';
 import {
   AnkiCard,
   PandaZapSettings,
@@ -12,6 +13,9 @@ import {
   SyncCardResult,
   SyncResult,
   SyncRunOptions,
+  LegacyNoteIdentity,
+  LegacyTagMigrationCheckpoint,
+  SourceTagMigrationProgress,
   SourceTagMigrationResult,
   PreparedMedia,
   describeConnection,
@@ -904,7 +908,11 @@ export class AnkiConnector {
   }
 
   /** The legacy normalization can collapse distinct paths without truncating. */
-  private isUniqueLegacyPath(notePath: string, currentPath = notePath): boolean {
+  private isUniqueLegacyPath(
+    notePath: string,
+    currentPath = notePath,
+    requireCurrentPath = true
+  ): boolean {
     const expectedTag = legacySourceTag(notePath).toLowerCase();
     if (this.settings.unresolvedLegacyTags.includes(expectedTag)) return false;
     if (
@@ -925,7 +933,7 @@ export class AnkiConnector {
         return false;
       }
     }
-    return currentPathExists;
+    return currentPathExists || !requireCurrentPath;
   }
 
   /**
@@ -978,12 +986,25 @@ export class AnkiConnector {
   async migrateSourceTag(
     fromPath: string,
     toPath: string,
-    toContent?: string
+    toContent?: string,
+    progress?: SourceTagMigrationProgress
   ): Promise<SourceTagMigrationResult> {
     const toTag = sourceTag(toPath);
     const hashedOldTag = sourceTag(fromPath);
     if (hashedOldTag === toTag) return { migrated: 0, unresolvedLegacy: false };
     const legacyOldTag = legacySourceTag(fromPath);
+    const removeTags = [hashedOldTag, legacyOldTag];
+    const endpoint = buildAnkiConnectUrl(this.settings);
+    const client = this.clientForCurrentEndpoint();
+    const checkpoint = progress?.checkpoint;
+    if (checkpoint === null) return { migrated: 0, unresolvedLegacy: true };
+    if (checkpoint) {
+      if (checkpoint.endpoint !== endpoint) {
+        throw new Error('Anki connection changed during legacy note migration');
+      }
+      return this.applyLegacyCheckpoint(client, checkpoint, fromPath, toPath);
+    }
+
     // A rename does not edit the note, so the renamed file's content is also the
     // old content and its `Deck::` override applies to the old path.
     const oldDeck = this.getDeckName(fromPath, toContent);
@@ -992,19 +1013,23 @@ export class AnkiConnector {
     const searchLegacy = this.eligibleTags(fromPath, oldDeck, toContent).includes(legacyOldTag);
 
     const hashedIds = new Set(
-      await this.findPluginNotes(pluginNoteQuery({ sourceTag: hashedOldTag }))
+      await this.findPluginNotes(pluginNoteQuery({ sourceTag: hashedOldTag }), client)
     );
     // The deck override can change before a rename, leaving old legacy cards in
     // a shared deck the current content no longer names. Search every deck and
     // rely on the ownership proof below instead of a deck filter.
     const legacyIds = searchLegacy
-      ? await this.findPluginNotes(pluginNoteQuery({ sourceTag: legacyOldTag }))
+      ? await this.findPluginNotes(pluginNoteQuery({ sourceTag: legacyOldTag }), client)
       : [];
 
     const allIds = [...new Set([...hashedIds, ...legacyIds])];
     if (allIds.length === 0) return { migrated: 0, unresolvedLegacy: false };
 
-    const notesInfo = parseNotesInfo(await this.ankiConnectRequest('notesInfo', { notes: allIds }));
+    const notesInfo = await client.request(
+      'notesInfo',
+      { notes: allIds },
+      { parse: parseNotesInfo }
+    );
 
     const defaultDeckMode = !this.settings.useNoteBased && !this.deckOverrideFor(toContent);
     const migrationOptions = {
@@ -1012,7 +1037,7 @@ export class AnkiConnector {
       newDeck,
       moveDeck: !defaultDeckMode && oldDeck !== newDeck,
       toTag,
-      removeTags: [hashedOldTag, legacyOldTag],
+      removeTags,
     };
 
     // Trusted hashed notes are migrated before the legacy attempt, so a legacy
@@ -1023,7 +1048,7 @@ export class AnkiConnector {
         hashedIds.has(note.noteId) && sourceTagOwnership(note.tags, expectedTags) === 'exact'
     );
     const ownedIds = new Set(ownedNotes.map((note) => note.noteId));
-    let migrated = await this.applySourceTagMigration(ownedNotes, migrationOptions);
+    let migrated = await this.applySourceTagMigration(client, ownedNotes, migrationOptions);
 
     const legacyCandidates = this.legacyOwnershipCandidates(
       notesInfo,
@@ -1058,8 +1083,78 @@ export class AnkiConnector {
         !ownedIds.has(note.noteId) &&
         questions.has(normalizeHtmlField(note.fields?.Front?.value ?? ''))
     );
-    migrated += await this.applySourceTagMigration(legacyTargets, migrationOptions);
+    if (migrationOptions.moveDeck && legacyTargets.length > 0) {
+      if (!progress) throw new Error('Cannot move legacy cards without saving the migration');
+      // Persist the ownership proof before the first legacy deck write.
+      const checkpoint = {
+        notes: legacyTargets.map(legacyNoteIdentity),
+        endpoint,
+        oldDeck,
+        newDeck,
+      };
+      await progress.persistCheckpoint(checkpoint);
+      const legacy = await this.applyLegacyCheckpoint(client, checkpoint, fromPath, toPath);
+      return { migrated: migrated + legacy.migrated, unresolvedLegacy: legacy.unresolvedLegacy };
+    }
+    migrated += await this.applySourceTagMigration(client, legacyTargets, migrationOptions);
     return { migrated, unresolvedLegacy: false };
+  }
+
+  private async applyLegacyCheckpoint(
+    client: AnkiConnectClient,
+    checkpoint: LegacyTagMigrationCheckpoint,
+    fromPath: string,
+    toPath: string
+  ): Promise<SourceTagMigrationResult> {
+    const toTag = sourceTag(toPath);
+    const [hashedOldTag, legacyOldTag] = sourceTags(fromPath);
+    const expected = new Map(checkpoint.notes.map((note) => [note.noteId, note]));
+    const noteIds = [...expected.keys()];
+    const freshNotes = await client.request(
+      'notesInfo',
+      { notes: noteIds },
+      { parse: parseNotesInfo }
+    );
+    const verified = freshNotes.filter((note) => {
+      const saved = expected.get(note.noteId);
+      if (!saved) return false;
+      const current = legacyNoteIdentity(note);
+      if (current.profile !== saved.profile && saved.profile !== null) {
+        throw new Error('Anki profile changed during legacy note migration');
+      }
+      return (
+        current.profile === saved.profile &&
+        current.fieldsHash === saved.fieldsHash &&
+        current.cardIds.length === saved.cardIds.length &&
+        current.cardIds.every((id, index) => id === saved.cardIds[index])
+      );
+    });
+    const removeTags = [hashedOldTag, legacyOldTag];
+    const oldTags = new Set(removeTags.map((tag) => tag.toLowerCase()));
+    // A saved checkpoint can resume an intermediate rename whose destination
+    // has already moved again, but a new legacy-tag collision still vetoes it.
+    const targets = this.isUniqueLegacyPath(fromPath, toPath, false)
+      ? this.legacyOwnershipCandidates(verified, noteIds, hashedOldTag, legacyOldTag)
+      : [];
+    const accountedFor = new Set(targets.map((note) => note.noteId));
+    for (const note of verified) {
+      if (
+        note.tags?.some((tag) => tag.toLowerCase() === PLUGIN_TAG) &&
+        sourceTagOwnership(note.tags, [toTag, legacyOldTag]) === 'exact' &&
+        !note.tags.some((tag) => oldTags.has(tag.toLowerCase()))
+      ) {
+        accountedFor.add(note.noteId);
+      }
+    }
+    const migrated = await this.applySourceTagMigration(client, targets, {
+      oldDeck: checkpoint.oldDeck,
+      newDeck: checkpoint.newDeck,
+      moveDeck: true,
+      toTag,
+      removeTags,
+      revalidateOnRetry: true,
+    });
+    return { migrated, unresolvedLegacy: noteIds.some((id) => !accountedFor.has(id)) };
   }
 
   /**
@@ -1076,7 +1171,8 @@ export class AnkiConnector {
     return notes.filter((note) => {
       if (
         !ids.has(note.noteId) ||
-        !note.tags?.some((tag) => tag.toLowerCase() === legacyOldTag.toLowerCase())
+        !note.tags?.some((tag) => tag.toLowerCase() === PLUGIN_TAG) ||
+        !note.tags.some((tag) => tag.toLowerCase() === legacyOldTag.toLowerCase())
       ) {
         return false;
       }
@@ -1111,12 +1207,16 @@ export class AnkiConnector {
   }
 
   /** Note IDs matching one AnkiConnect query. */
-  private async findPluginNotes(query: string): Promise<number[]> {
-    return parseNoteIds(await this.ankiConnectRequest('findNotes', { query }));
+  private async findPluginNotes(
+    query: string,
+    client = this.clientForCurrentEndpoint()
+  ): Promise<number[]> {
+    return client.request('findNotes', { query }, { parse: parseNoteIds });
   }
 
   /** Retags the given notes and moves the cards still in the old deck. */
   private async applySourceTagMigration(
+    client: AnkiConnectClient,
     notes: readonly AnkiNoteInfo[],
     options: {
       oldDeck: string;
@@ -1124,10 +1224,12 @@ export class AnkiConnector {
       moveDeck: boolean;
       toTag: string;
       removeTags: readonly string[];
+      revalidateOnRetry?: boolean;
     }
   ): Promise<number> {
     if (notes.length === 0) return 0;
-    const cardsByNote = await this.fetchCardsByNote(notes);
+    const cardsByNote = await this.fetchCardsByNote(client, notes);
+    const writeOptions = options.revalidateOnRetry ? { idempotent: false } : undefined;
     const removeTags = new Set(options.removeTags.map((tag) => tag.toLowerCase()));
 
     for (const note of notes) {
@@ -1135,9 +1237,8 @@ export class AnkiConnector {
       if (!noteId) continue;
 
       // The deck moves first. If the tag update then fails, the note still
-      // carries the old tag, so the retry finds it again; the other order would
-      // retag it and lose the pending deck move. Only cards still in the deck the
-      // old path targeted are moved, so a card the user moved by hand stays put.
+      // carries the old tag. Reversing the order can lose the pending deck move.
+      // Only cards still in the old deck move, so hand-moved cards stay put.
       if (options.moveDeck) {
         const cards = cardsByNote.get(noteId) ?? [];
         const cardsToMove = cards
@@ -1145,10 +1246,11 @@ export class AnkiConnector {
           .map((card) => card.cardId);
         if (cardsToMove.length > 0) {
           parseNullResult(
-            await this.ankiConnectRequest('changeDeck', {
-              cards: cardsToMove,
-              deck: options.newDeck,
-            }),
+            await client.request(
+              'changeDeck',
+              { cards: cardsToMove, deck: options.newDeck },
+              writeOptions
+            ),
             'deck change result'
           );
         }
@@ -1159,10 +1261,7 @@ export class AnkiConnector {
         tags.push(options.toTag);
       }
       parseNullResult(
-        await this.ankiConnectRequest('updateNoteTags', {
-          note: noteId,
-          tags,
-        }),
+        await client.request('updateNoteTags', { note: noteId, tags }, writeOptions),
         'tag update result'
       );
     }
@@ -1174,6 +1273,7 @@ export class AnkiConnector {
 
   /** Card details per note, so a source tag migration can move decks. */
   private async fetchCardsByNote(
+    client: AnkiConnectClient,
     notes: readonly AnkiNoteInfo[]
   ): Promise<Map<number, AnkiCardInfo[]>> {
     const byNote = new Map<number, AnkiCardInfo[]>();
@@ -1188,9 +1288,7 @@ export class AnkiConnector {
     }
     if (cardIds.size === 0) return byNote;
 
-    const cardsInfo = parseCardsInfo(
-      await this.ankiConnectRequest('cardsInfo', { cards: [...cardIds] })
-    );
+    const cardsInfo = parseCardsInfo(await client.request('cardsInfo', { cards: [...cardIds] }));
     for (const card of cardsInfo) {
       if (card.note === undefined) continue;
       const entries = byNote.get(card.note);
@@ -1384,6 +1482,18 @@ export class AnkiConnector {
   ): Promise<unknown> {
     return this.clientForCurrentEndpoint().request(action, params);
   }
+}
+
+function legacyNoteIdentity(note: AnkiNoteInfo): LegacyNoteIdentity {
+  const fields = Object.keys(note.fields)
+    .sort()
+    .map((name) => [name, note.fields[name]?.value]);
+  return {
+    noteId: note.noteId,
+    profile: note.profile ?? null,
+    cardIds: [...(note.cards ?? [])].sort((a, b) => a - b),
+    fieldsHash: createHash('sha256').update(JSON.stringify(fields)).digest('hex'),
+  };
 }
 
 /** Compare exact values; normalization could hide an edit made after preview. */

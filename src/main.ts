@@ -799,7 +799,7 @@ export default class PandaZapPlugin extends Plugin {
     // and drop its entry.
     const unsettled = new Set<string>();
 
-    for (const migration of pending) {
+    for (let migration of pending) {
       if (unsettled.has(migration.fromPath)) {
         failed.push(migration);
         unsettled.add(migration.toPath);
@@ -807,7 +807,10 @@ export default class PandaZapPlugin extends Plugin {
       }
 
       let content: string | undefined;
-      const file = this.app.vault.getAbstractFileByPath(migration.toPath);
+      const file =
+        migration.legacyCheckpoint === undefined
+          ? this.app.vault.getAbstractFileByPath(migration.toPath)
+          : null;
       if (file instanceof TFile) {
         try {
           content = await this.app.vault.read(file);
@@ -823,15 +826,38 @@ export default class PandaZapPlugin extends Plugin {
       }
 
       let result: SourceTagMigrationResult;
+      const isCurrent = (entry: PendingTagMigration) =>
+        entry.fromPath === migration.fromPath && entry.toPath === migration.toPath;
       try {
         result = await this.ankiConnector.migrateSourceTag(
           migration.fromPath,
           migration.toPath,
-          content
+          content,
+          {
+            checkpoint: migration.legacyCheckpoint,
+            persistCheckpoint: async (legacyCheckpoint) => {
+              const updated = { ...migration, legacyCheckpoint };
+              this.settings.pendingTagMigrations = this.settings.pendingTagMigrations.map(
+                (entry) => (isCurrent(entry) ? updated : entry)
+              );
+              try {
+                await this.saveSettings();
+                if (!this.settings.pendingTagMigrations.find(isCurrent)?.legacyCheckpoint) {
+                  throw new Error('Could not save the verified legacy notes');
+                }
+              } catch (error: unknown) {
+                // An in-memory checkpoint must not authorize writes on a later flush.
+                this.settings.pendingTagMigrations = this.settings.pendingTagMigrations.map(
+                  (entry) => (isCurrent(entry) ? migration : entry)
+                );
+                throw error;
+              }
+              migration = updated;
+            },
+          }
         );
       } catch (error: unknown) {
-        // The old tag is still on the notes, so syncing them now would duplicate
-        // them. Keep the entry and try the unrelated entries after it.
+        // Sync could duplicate notes that still carry the old tag.
         console.warn('PandaZap: source tag migration failed', migration.toPath, error);
         failed.push(migration);
         unsettled.add(migration.toPath);
@@ -853,7 +879,7 @@ export default class PandaZapPlugin extends Plugin {
       }
 
       this.settings.pendingTagMigrations = this.settings.pendingTagMigrations.filter(
-        (entry) => entry.fromPath !== migration.fromPath || entry.toPath !== migration.toPath
+        (entry) => !isCurrent(entry)
       );
       try {
         const save = this.saveSettings();

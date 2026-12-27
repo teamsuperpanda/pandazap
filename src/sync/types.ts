@@ -16,6 +16,8 @@ export interface PreparedMedia {
 export interface AnkiNoteInfo {
   /** Numeric note ID, as Anki Connect returns it. */
   noteId: number;
+  /** Active Anki profile name, when returned by notesInfo. */
+  profile?: string;
   fields: {
     Front?: { value: string };
     Back?: { value: string };
@@ -41,6 +43,31 @@ export interface AnkiCardInfo {
 export interface PendingTagMigration {
   fromPath: string;
   toPath: string;
+  /** Absent on old queue entries; null means the saved checkpoint was invalid. */
+  legacyCheckpoint?: LegacyTagMigrationCheckpoint | null;
+}
+
+/** Ownership and deck targets verified before the first legacy deck move. */
+export interface LegacyTagMigrationCheckpoint {
+  notes: readonly LegacyNoteIdentity[];
+  endpoint: string;
+  oldDeck: string;
+  newDeck: string;
+}
+
+/** Evidence from the verified notesInfo snapshot, not a collection UUID. */
+export interface LegacyNoteIdentity {
+  noteId: number;
+  profile: string | null;
+  /** Anki assigns card IDs from creation timestamps; moving decks keeps them. */
+  cardIds: readonly number[];
+  /** Digest of exact field names and values, including the verified Front. */
+  fieldsHash: string;
+}
+
+export interface SourceTagMigrationProgress {
+  checkpoint?: LegacyTagMigrationCheckpoint | null;
+  persistCheckpoint: (checkpoint: LegacyTagMigrationCheckpoint) => Promise<void>;
 }
 
 /** Outcome of moving the Anki notes of one renamed vault path. */
@@ -48,8 +75,8 @@ export interface SourceTagMigrationResult {
   /** Notes that were retagged, and moved when their deck changed. */
   migrated: number;
   /**
-   * Legacy-tagged notes matched the old tag but none could be proven to belong
-   * to the renamed note. They were left in Anki and may now be orphans.
+   * Some legacy-tagged notes could not be verified or recovered and may remain
+   * in Anki as orphans.
    */
   unresolvedLegacy: boolean;
 }

@@ -613,6 +613,262 @@ describe('note rename migration', () => {
     expect(syncCards).not.toHaveBeenCalled();
   });
 
+  it('reloads the verified legacy IDs and retags the original note after a partial move', async () => {
+    const migration = { fromPath: 'folder/note.md', toPath: 'other/renamed.md' };
+    const content = 'Q: Q\nA: A';
+    const harness = createHarness({ [migration.toPath]: content });
+    const plugin = await loadPlugin(harness);
+    plugin.settings.pendingTagMigrations = [migration];
+    const legacyTag = legacySourceTag(migration.fromPath);
+    addAnkiNote(anki, 11, ['panda-zap', legacyTag, 'keep-me'], 'folder::note');
+    anki.failActions.add('updateNoteTags');
+
+    expect(await plugin.flushPendingTagMigrations()).toMatchObject([
+      { ...migration, legacyCheckpoint: { notes: [{ noteId: 11, cardIds: [11] }] } },
+    ]);
+    expect(anki.cards[0].deckName).toBe('other::renamed');
+    expect(anki.notes[0].tags).toContain(legacyTag);
+    const saved: unknown = saveData.mock.lastCall?.[0];
+    expect(saved).toMatchObject({
+      pendingTagMigrations: [
+        { ...migration, legacyCheckpoint: { notes: [{ noteId: 11, cardIds: [11] }] } },
+      ],
+    });
+    expect(saveData.mock.invocationCallOrder[0]).toBeLessThan(
+      requestUrl.mock.invocationCallOrder[
+        anki.requests.findIndex((request) => request.action === 'changeDeck')
+      ]
+    );
+
+    anki.failActions.clear();
+    addAnkiNote(anki, 12, ['panda-zap', legacyTag], 'other::renamed');
+    anki.requests.length = 0;
+    loadData.mockResolvedValue(JSON.parse(JSON.stringify(saved)));
+    const reloaded = await loadPlugin(harness);
+
+    expect(
+      anki.requests.filter((request) => request.action === 'notesInfo').map(({ params }) => params)
+    ).toEqual([{ notes: [11] }]);
+    expect(anki.requests.map((request) => request.action)).not.toContain('changeDeck');
+    expect(anki.notes[0].tags).toEqual(['panda-zap', 'keep-me', sourceTag(migration.toPath)]);
+    expect(anki.notes[1].tags).toEqual(['panda-zap', legacyTag]);
+    expect(reloaded.settings.pendingTagMigrations).toEqual([]);
+  });
+
+  it('leaves checkpointed legacy cards alone when a colliding vault path appears', async () => {
+    const migration = { fromPath: 'folder/note.md', toPath: 'other/renamed.md' };
+    const content = 'Q: Q\nA: A';
+    const harness = createHarness({ [migration.toPath]: content });
+    const plugin = await loadPlugin(harness);
+    plugin.settings.pendingTagMigrations = [migration];
+    const legacyTag = legacySourceTag(migration.fromPath);
+    addAnkiNote(anki, 11, ['panda-zap', legacyTag], 'folder::note');
+    anki.failActions.add('updateNoteTags');
+    expect(await plugin.flushPendingTagMigrations()).toMatchObject([
+      { ...migration, legacyCheckpoint: { notes: [{ noteId: 11 }] } },
+    ]);
+
+    const collision = 'folder_note.md';
+    harness.files.set(collision, { content, file: newFile(collision) });
+    anki.failActions.clear();
+    anki.requests.length = 0;
+
+    expect(await plugin.flushPendingTagMigrations()).toEqual([]);
+    expect(anki.requests.map(({ action }) => action)).not.toContain('updateNoteTags');
+    expect(anki.notes[0].tags).toContain(legacyTag);
+    expect(plugin.settings.unresolvedLegacyTags).toContain(legacyTag.toLowerCase());
+  });
+
+  it('persists and resumes a verified legacy note whose cards are not reported', async () => {
+    const migration = { fromPath: 'folder/note.md', toPath: 'other/renamed.md' };
+    const content = 'Q: Q\nA: A';
+    const harness = createHarness({ [migration.toPath]: content });
+    const plugin = await loadPlugin(harness);
+    plugin.settings.pendingTagMigrations = [migration];
+    const legacyTag = legacySourceTag(migration.fromPath);
+    addAnkiNote(anki, 11, ['panda-zap', legacyTag], 'folder::note');
+    anki.omitNoteCards = true;
+    anki.failActions.add('updateNoteTags');
+
+    expect(await plugin.flushPendingTagMigrations()).toMatchObject([
+      { ...migration, legacyCheckpoint: { notes: [{ noteId: 11, cardIds: [] }] } },
+    ]);
+    expect(plugin.settings.pendingTagMigrations).toMatchObject([
+      { ...migration, legacyCheckpoint: { notes: [{ noteId: 11, cardIds: [] }] } },
+    ]);
+    expect(anki.notes[0].tags).toEqual(['panda-zap', legacyTag]);
+    expect(anki.requests.map(({ action }) => action)).not.toContain('changeDeck');
+    const saved: unknown = saveData.mock.lastCall?.[0];
+    expect(saved).toMatchObject({
+      pendingTagMigrations: [
+        { ...migration, legacyCheckpoint: { notes: [{ noteId: 11, cardIds: [] }] } },
+      ],
+    });
+
+    anki.failActions.clear();
+    anki.requests.length = 0;
+    loadData.mockResolvedValue(JSON.parse(JSON.stringify(saved)));
+    const reloaded = await loadPlugin(harness);
+
+    expect(anki.requests.map(({ action }) => action)).not.toContain('changeDeck');
+    expect(anki.notes[0].tags).toEqual(['panda-zap', sourceTag(migration.toPath)]);
+    expect(reloaded.settings.pendingTagMigrations).toEqual([]);
+  });
+
+  it('does not move legacy cards when saving their verified IDs fails', async () => {
+    const migration = { fromPath: 'folder/note.md', toPath: 'other/renamed.md' };
+    const plugin = await loadPlugin(createHarness({ [migration.toPath]: 'Q: Q\nA: A' }));
+    plugin.settings.pendingTagMigrations = [migration];
+    const oldTags = ['panda-zap', legacySourceTag(migration.fromPath)];
+    addAnkiNote(anki, 11, [...oldTags], 'folder::note');
+    saveData.mockRejectedValue(new Error('disk write failed'));
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await plugin.flushPendingTagMigrations()).toEqual([migration]);
+      expect(plugin.settings.pendingTagMigrations).toEqual([migration]);
+    }
+    expect(saveData).toHaveBeenCalledTimes(2);
+    expect(anki.requests.map((request) => request.action)).not.toContain('changeDeck');
+    expect(anki.requests.map((request) => request.action)).not.toContain('updateNoteTags');
+    expect(anki.cards[0].deckName).toBe('folder::note');
+    expect(anki.notes[0].tags).toEqual(oldTags);
+
+    saveData.mockResolvedValue(undefined);
+    expect(await plugin.flushPendingTagMigrations()).toEqual([]);
+    expect(anki.cards[0].deckName).toBe('other::renamed');
+    expect(anki.notes[0].tags).toContain(sourceTag(migration.toPath));
+  });
+
+  it('rechecks ownership after the checkpoint is saved and before any legacy write', async () => {
+    const migration = { fromPath: 'folder/note.md', toPath: 'other/renamed.md' };
+    const plugin = await loadPlugin(createHarness({ [migration.toPath]: 'Q: Q\nA: A' }));
+    plugin.settings.pendingTagMigrations = [migration];
+    const oldTags = ['panda-zap', legacySourceTag(migration.fromPath)];
+    addAnkiNote(anki, 11, [...oldTags], 'folder::note');
+    const claimedTags = [...oldTags, sourceTag('sibling.md')];
+    saveData.mockImplementationOnce(async () => {
+      anki.notes[0].tags = [...claimedTags];
+    });
+
+    expect(await plugin.flushPendingTagMigrations()).toEqual([]);
+    expect(
+      anki.requests.filter((request) => request.action === 'notesInfo').map(({ params }) => params)
+    ).toEqual([{ notes: [11] }, { notes: [11] }]);
+    expect(anki.requests.map(({ action }) => action)).not.toContain('changeDeck');
+    expect(anki.requests.map(({ action }) => action)).not.toContain('updateNoteTags');
+    expect(anki.notes[0].tags).toEqual(claimedTags);
+    expect(anki.cards[0].deckName).toBe('folder::note');
+    expect(notices[0]).toContain('may remain in Anki as orphans');
+  });
+
+  it.each(['Front', 'card IDs'])(
+    'does not resume a same-ID legacy note with different %s and no reported profile',
+    async (difference) => {
+      const migration = { fromPath: 'folder/note.md', toPath: 'other/renamed.md' };
+      const plugin = await loadPlugin(createHarness({ [migration.toPath]: 'Q: Q\nA: A' }));
+      plugin.settings.pendingTagMigrations = [migration];
+      const oldTags = ['panda-zap', legacySourceTag(migration.fromPath)];
+      addAnkiNote(anki, 11, [...oldTags], 'folder::note');
+      anki.failActions.add('updateNoteTags');
+      expect(await plugin.flushPendingTagMigrations()).toHaveLength(1);
+      anki.failActions.clear();
+      anki.requests.length = 0;
+      anki.cards[0].deckName = 'folder::note';
+      if (difference === 'Front') {
+        anki.notes[0].front = 'Unrelated question';
+      } else {
+        anki.notes[0].cards = [12];
+        anki.cards[0].cardId = 12;
+      }
+
+      expect(await plugin.flushPendingTagMigrations()).toEqual([]);
+      expect(anki.requests.map(({ action }) => action)).not.toContain('changeDeck');
+      expect(anki.requests.map(({ action }) => action)).not.toContain('updateNoteTags');
+      expect(anki.notes[0].tags).toEqual(oldTags);
+      expect(notices[0]).toContain('may remain in Anki as orphans');
+    }
+  );
+
+  it('keeps the rename pending when an identical note is in a different reported profile', async () => {
+    const migration = { fromPath: 'folder/note.md', toPath: 'other/renamed.md' };
+    const plugin = await loadPlugin(createHarness({ [migration.toPath]: 'Q: Q\nA: A' }));
+    plugin.settings.pendingTagMigrations = [migration];
+    anki.profile = 'Original';
+    const oldTags = ['panda-zap', legacySourceTag(migration.fromPath)];
+    addAnkiNote(anki, 11, [...oldTags], 'folder::note');
+    anki.failActions.add('updateNoteTags');
+    expect(await plugin.flushPendingTagMigrations()).toHaveLength(1);
+    anki.failActions.clear();
+    anki.requests.length = 0;
+    anki.profile = 'Other';
+    anki.cards[0].deckName = 'folder::note';
+
+    expect(await plugin.flushPendingTagMigrations()).toHaveLength(1);
+    expect(anki.requests.map(({ action }) => action)).not.toContain('changeDeck');
+    expect(anki.requests.map(({ action }) => action)).not.toContain('updateNoteTags');
+    expect(anki.notes[0].tags).toEqual(oldTags);
+  });
+
+  it('revalidates the saved Front after the checkpoint is saved and before any write', async () => {
+    const migration = { fromPath: 'folder/note.md', toPath: 'other/renamed.md' };
+    const plugin = await loadPlugin(createHarness({ [migration.toPath]: 'Q: Q\nA: A' }));
+    plugin.settings.pendingTagMigrations = [migration];
+    const oldTags = ['panda-zap', legacySourceTag(migration.fromPath)];
+    addAnkiNote(anki, 11, [...oldTags], 'folder::note');
+    saveData.mockImplementationOnce(async () => {
+      anki.notes[0].front = 'Unrelated question';
+    });
+
+    expect(await plugin.flushPendingTagMigrations()).toEqual([]);
+    expect(anki.requests.map(({ action }) => action)).not.toContain('changeDeck');
+    expect(anki.requests.map(({ action }) => action)).not.toContain('updateNoteTags');
+    expect(anki.notes[0].tags).toEqual(oldTags);
+    expect(anki.cards[0].deckName).toBe('folder::note');
+    expect(notices[0]).toContain('may remain in Anki as orphans');
+  });
+
+  it('keeps the rename pending when the Anki profile changes during the checkpoint save', async () => {
+    const migration = { fromPath: 'folder/note.md', toPath: 'other/renamed.md' };
+    const plugin = await loadPlugin(createHarness({ [migration.toPath]: 'Q: Q\nA: A' }));
+    plugin.settings.pendingTagMigrations = [migration];
+    anki.profile = 'Original';
+    const oldTags = ['panda-zap', legacySourceTag(migration.fromPath)];
+    addAnkiNote(anki, 11, [...oldTags], 'folder::note');
+    saveData.mockImplementationOnce(async () => {
+      anki.profile = 'Other';
+    });
+
+    expect(await plugin.flushPendingTagMigrations()).toMatchObject([
+      { ...migration, legacyCheckpoint: { notes: [{ noteId: 11 }] } },
+    ]);
+    expect(anki.requests.map(({ action }) => action)).not.toContain('changeDeck');
+    expect(anki.requests.map(({ action }) => action)).not.toContain('updateNoteTags');
+    expect(anki.notes[0].tags).toEqual(oldTags);
+    expect(anki.cards[0].deckName).toBe('folder::note');
+    expect(plugin.settings.pendingTagMigrations).toHaveLength(1);
+  });
+
+  it('warns rather than retagging a checkpointed note now claimed by another path', async () => {
+    const migration = { fromPath: 'folder/note.md', toPath: 'other/renamed.md' };
+    const harness = createHarness({ [migration.toPath]: 'Q: Q\nA: A' });
+    const plugin = await loadPlugin(harness);
+    plugin.settings.pendingTagMigrations = [migration];
+    const legacyTag = legacySourceTag(migration.fromPath);
+    addAnkiNote(anki, 11, ['panda-zap', legacyTag], 'folder::note');
+    anki.failActions.add('updateNoteTags');
+    await plugin.flushPendingTagMigrations();
+    anki.failActions.clear();
+    const claimedTags = ['panda-zap', legacyTag, sourceTag('sibling.md')];
+    anki.notes[0].tags = [...claimedTags];
+
+    expect(await plugin.flushPendingTagMigrations()).toEqual([]);
+    expect(anki.notes[0].tags).toEqual(claimedTags);
+    expect(notices).toContain(
+      'Older Anki cards of renamed note "other/renamed.md" could not be identified and may remain in Anki as orphans.'
+    );
+    expect(plugin.settings.pendingTagMigrations).toEqual([]);
+  });
+
   it('keeps draining other entries and blocks only the affected sync', async () => {
     const harness = createHarness({ 'a/new.md': 'Q: Q\nA: A', 'b/new.md': 'Q: Q\nA: A' });
     const plugin = await loadPlugin(harness);

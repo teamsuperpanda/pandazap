@@ -72,6 +72,12 @@ export function parseNotesInfo(value: unknown): AnkiNoteInfo[] {
       throw invalid('note information');
     }
     const note: AnkiNoteInfo = { noteId: entry.noteId, fields: entry.fields };
+    if (entry.profile != null) {
+      if (typeof entry.profile !== 'string' || !entry.profile.trim()) {
+        throw invalid('note profile');
+      }
+      note.profile = entry.profile;
+    }
     if (entry.tags !== undefined) {
       if (!isStringArray(entry.tags)) throw invalid('note information');
       note.tags = entry.tags;
