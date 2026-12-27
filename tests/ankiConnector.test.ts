@@ -531,7 +531,7 @@ describe('AnkiConnector', () => {
         { noteId: 22, front: 'New', back: 'answer', tags: ['panda-zap', tag], cards: [22] },
       ],
       cards: [
-        { cardId: 11, note: 11, deckName },
+        { cardId: 11, note: 11, deckName: `${deckName}::Child` },
         { cardId: 22, note: 22, deckName: 'Folder::Topic (draft)X1' },
       ],
     });
@@ -543,12 +543,13 @@ describe('AnkiConnector', () => {
     expect(requests('notesInfo').map(({ params }) => params?.notes)).toEqual([[11], [11]]);
   });
 
-  it('finds the literal source tag for sync on save, not a wildcard lookalike', async () => {
+  it('detects only exact source tags for sync on save and emptied notes', async () => {
     const path = 'Folder/Topic (draft)_1.md';
     const tag = sourceTag(path);
+    const legacy = legacySourceTag(path);
     const anki = installFakeAnki(requestUrl, {
       notes: [
-        { noteId: 11, front: 'Q', back: 'A', tags: ['panda-zap', tag], cards: [] },
+        { noteId: 11, front: 'Q', back: 'A', tags: ['panda-zap', tag, `${tag}::Child`], cards: [] },
         {
           noteId: 22,
           front: 'Q',
@@ -556,13 +557,25 @@ describe('AnkiConnector', () => {
           tags: ['panda-zap', tag.replace(/_/g, 'X')],
           cards: [],
         },
+        {
+          noteId: 33,
+          front: 'Q',
+          back: 'A',
+          tags: ['panda-zap', `${tag}::Child`, `${legacy}::Child`],
+          cards: [],
+        },
       ],
     });
 
     const connector = new AnkiConnector(settings, app);
     expect(await connector.hasNotesForSourceTag(path)).toBe(true);
-    expect((await connector.analyzeSyncOperation([], path)).cardsToDelete).toHaveLength(1);
-    expect(requests('notesInfo').map(({ params }) => params?.notes)).toEqual([[11]]);
+    expect((await connector.analyzeSyncOperation([], path)).cardsToDelete).toMatchObject([
+      { existingCardId: 11 },
+    ]);
+    expect(requests('notesInfo').map(({ params }) => params?.notes)).toEqual([
+      [11, 33],
+      [11, 33],
+    ]);
     anki.notes.shift();
     expect(await connector.hasNotesForSourceTag(path)).toBe(false);
   });
@@ -1217,5 +1230,24 @@ describe('AnkiConnector', () => {
       deckName,
       'Topic (draft)X1',
     ]);
+  });
+
+  it('does not retag or move a note with only descendant source tags', async () => {
+    const path = 'Topic (draft)_1.md';
+    const tags = ['panda-zap', `${sourceTag(path)}::Child`, `${legacySourceTag(path)}::Child`];
+    const anki = installFakeAnki(requestUrl, {
+      notes: [{ noteId: 11, front: 'Q', back: 'A', tags, cards: [11] }],
+      cards: [{ cardId: 11, note: 11, deckName: 'Topic (draft)_1' }],
+    });
+
+    const connector = new AnkiConnector(settings, app);
+    expect(await connector.migrateSourceTag(path, 'renamed.md', 'Q: Q\nA: A')).toEqual({
+      migrated: 0,
+      unresolvedLegacy: false,
+    });
+    expect(requests('notesInfo').map(({ params }) => params?.notes)).toEqual([[11]]);
+    expect(requests('updateNoteTags')).toEqual([]);
+    expect(requests('changeDeck')).toEqual([]);
+    expect(anki.notes[0].tags).toEqual(tags);
   });
 });

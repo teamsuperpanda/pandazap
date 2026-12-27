@@ -20,6 +20,7 @@ export function pluginNoteQuery({
   const terms = [];
   if (deckName !== undefined) terms.push(`deck:${deckSearchValue(deckName)}`);
   terms.push(`tag:${PLUGIN_TAG}`);
+  // Anki includes descendant tags. Callers must check the exact source tag in notesInfo.
   if (sourceTag !== undefined) terms.push(`tag:${quoteSearchValue(sourceTag)}`);
   return terms.join(' ');
 }

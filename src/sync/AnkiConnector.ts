@@ -611,7 +611,7 @@ export class AnkiConnector {
     // Same rule a normal sync uses before trusting a truncated legacy tag.
     const searchLegacy = this.eligibleTags(fromPath, oldDeck, toContent).includes(legacyOldTag);
 
-    const ownedIds = new Set(
+    const hashedIds = new Set(
       await this.findPluginNotes(pluginNoteQuery({ sourceTag: hashedOldTag }))
     );
     // The legacy tag can name several deep siblings, so only the deck the old
@@ -620,7 +620,7 @@ export class AnkiConnector {
       ? await this.findPluginNotes(pluginNoteQuery({ deckName: oldDeck, sourceTag: legacyOldTag }))
       : [];
 
-    const allIds = [...new Set([...ownedIds, ...legacyIds])];
+    const allIds = [...new Set([...hashedIds, ...legacyIds])];
     if (allIds.length === 0) return { migrated: 0, unresolvedLegacy: false };
 
     const notesInfo = parseNotesInfo(await this.ankiConnectRequest('notesInfo', { notes: allIds }));
@@ -636,7 +636,10 @@ export class AnkiConnector {
 
     // Trusted hashed notes are migrated before the legacy attempt, so a legacy
     // problem never leaves the note's current cards behind.
-    const ownedNotes = notesInfo.filter((note) => ownedIds.has(note.noteId));
+    const ownedNotes = notesInfo.filter(
+      (note) => hashedIds.has(note.noteId) && note.tags?.includes(hashedOldTag)
+    );
+    const ownedIds = new Set(ownedNotes.map((note) => note.noteId));
     let migrated = await this.applySourceTagMigration(ownedNotes, migrationOptions);
 
     const legacyCandidates = this.legacyOwnershipCandidates(
@@ -812,7 +815,9 @@ export class AnkiConnector {
     const tagsInPlay = new Set(this.eligibleTags(notePath, deckName, noteContent));
     for (const tag of tagsInPlay) {
       const noteIds = await this.findPluginNotes(pluginNoteQuery({ sourceTag: tag }));
-      if (noteIds.length > 0) return true;
+      if (noteIds.length === 0) continue;
+      const notes = parseNotesInfo(await this.ankiConnectRequest('notesInfo', { notes: noteIds }));
+      if (notes.some((note) => note.tags?.includes(tag))) return true;
     }
     return false;
   }

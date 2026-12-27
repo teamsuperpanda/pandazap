@@ -3,7 +3,7 @@
 All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
-- Fixed: sync, sync on save, and note renames find the right Anki cards when source tags or deck names contain search characters such as parentheses and underscores.
+- Fixed: sync, sync on save, and note renames find the right Anki cards when source tags or deck names contain search characters such as parentheses and underscores. Child tags do not count as a match for a note's source tag.
 
 ## [1.3.1] - 2026-12-20
 - Updated development dependencies to their latest compatible releases.
