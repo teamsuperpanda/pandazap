@@ -63,7 +63,7 @@ export default class PandaZapPlugin extends Plugin {
   /** Session cache of whether a note already has Anki notes. */
   private noteHasCardsCache = new Map<string, boolean>();
   private syncStatusItem: HTMLElement | null = null;
-  private syncStatusText = '';
+  private syncStatus: { text: string; notePath?: string } = { text: '' };
   private syncStatusError: { key: string; notePath: string; shownAt: number } | null = null;
 
   async onload() {
@@ -157,7 +157,7 @@ export default class PandaZapPlugin extends Plugin {
       })
     );
 
-    // A deleted note can no longer be the source of a status bar error.
+    // A deleted note can no longer own the sync status.
     this.registerEvent(
       this.app.vault.on('delete', (file) => {
         if (file instanceof TFile && file.extension === 'md') this.handleNoteDeleted(file.path);
@@ -493,8 +493,8 @@ export default class PandaZapPlugin extends Plugin {
     if (abort) abort.cancelled = true;
     const directAbort = this.directSyncAborts.get(notePath);
     if (directAbort) directAbort.cancelled = true;
-    if (this.syncStatusError?.notePath !== notePath) return;
-    this.clearSyncStatusError();
+    if (this.syncStatusError?.notePath === notePath) this.clearSyncStatusError();
+    if (this.syncStatus.notePath !== notePath) return;
     this.setSyncStatus(
       this.settings.syncOnSave ? 'Panda Zap: idle' : '',
       this.settings.syncOnSave ? 'Sync on save is active' : ''
@@ -571,7 +571,11 @@ export default class PandaZapPlugin extends Plugin {
     const hasCards = await this.hasCardsInAnki(notePath, context.noteContent);
     if (!hasCards || !this.canContinueSilentSync(abort)) return;
 
-    this.setSyncStatus(`Panda Zap: syncing ${noteName(notePath)}`, `Syncing ${notePath} to Anki`);
+    this.setSyncStatus(
+      `Panda Zap: syncing ${noteName(notePath)}`,
+      `Syncing ${notePath} to Anki`,
+      notePath
+    );
     try {
       const result = await this.ankiConnector.syncCards(
         context.cards,
@@ -600,7 +604,8 @@ export default class PandaZapPlugin extends Plugin {
       if (changedInAnki > 0) {
         this.setSyncStatus(
           `Panda Zap: ${changedInAnki} changed in Anki`,
-          `${changedInAnki} ${plural(changedInAnki, 'card')} for ${notePath} changed in Anki and were left alone`
+          `${changedInAnki} ${plural(changedInAnki, 'card')} for ${notePath} changed in Anki and were left alone`,
+          notePath
         );
         return;
       }
@@ -639,13 +644,13 @@ export default class PandaZapPlugin extends Plugin {
     return createSyncContext(cards, notePath, content);
   }
 
-  private setSyncStatus(text: string, tooltip: string): void {
+  private setSyncStatus(text: string, tooltip: string, notePath?: string): void {
     // The item is created during onload; after unload Obsidian owns its removal.
     if (this.unloaded || !this.syncStatusItem) return;
     this.syncStatusItem.setText(text);
     this.syncStatusItem.setAttribute('aria-label', tooltip);
     this.syncStatusItem.setAttribute('title', tooltip);
-    this.syncStatusText = text;
+    this.syncStatus = { text, notePath };
   }
 
   private reportSilentSyncFailure(notePath: string, error: unknown): void {
@@ -660,8 +665,8 @@ export default class PandaZapPlugin extends Plugin {
     const shownAt = this.syncStatusError && repeated ? this.syncStatusError.shownAt : now;
     this.syncStatusError = { key, notePath, shownAt };
     const text = `Panda Zap: sync failed - ${noteName(notePath)}`;
-    if (repeated && this.syncStatusText === text) return;
-    this.setSyncStatus(text, `Last sync on save for ${notePath} failed: ${message}`);
+    if (repeated && this.syncStatus.notePath === notePath && this.syncStatus.text === text) return;
+    this.setSyncStatus(text, `Last sync on save for ${notePath} failed: ${message}`, notePath);
   }
 
   private clearSyncStatusError(): void {

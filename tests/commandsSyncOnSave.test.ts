@@ -1088,6 +1088,49 @@ describe('sync on save', () => {
     expect(statusBarState.text).toBe('Panda Zap: idle');
   });
 
+  it.each([
+    { deletedPath: 'a/note.md', title: 'Syncing b/note.md to Anki' },
+    { deletedPath: 'b/note.md', title: 'Sync on save is active' },
+  ])('clears only status owned by $deletedPath', async ({ deletedPath, title }) => {
+    const harness = await createHarness({
+      'a/note.md': 'Q: Q1\nA: A1',
+      'b/note.md': 'Q: Q2\nA: A2',
+    });
+    const first = deferred<{ cards: [] }>();
+    const second = deferred<{ cards: [] }>();
+    const connector = stubConnector({
+      hasNotesForSourceTag: vi.fn().mockResolvedValue(true),
+      syncCards: vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise),
+    });
+    useConnector(harness.plugin, connector);
+    useSettings(harness.plugin, { syncOnSave: true });
+    vi.useFakeTimers();
+
+    const modify = harness.vaultHandlers.get('modify');
+    modify?.(harness.file('a/note.md'));
+    await vi.advanceTimersByTimeAsync(SYNC_ON_SAVE_DEBOUNCE_MS);
+    modify?.(harness.file('b/note.md'));
+    await vi.advanceTimersByTimeAsync(SYNC_ON_SAVE_DEBOUNCE_MS);
+    expect(connector.syncCards).toHaveBeenCalledTimes(2);
+    expect(statusBarState.attributes.title).toBe('Syncing b/note.md to Anki');
+
+    harness.vaultHandlers.get('delete')?.(harness.file(deletedPath));
+    const textAfterDelete =
+      deletedPath === 'a/note.md' ? 'Panda Zap: syncing note' : 'Panda Zap: idle';
+    expect(statusBarState.text).toBe(textAfterDelete);
+    expect(statusBarState.attributes.title).toBe(title);
+
+    const [deletedRun, otherRun] = deletedPath === 'a/note.md' ? [first, second] : [second, first];
+    deletedRun.resolve({ cards: [] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(statusBarState.text).toBe(textAfterDelete);
+    expect(statusBarState.attributes.title).toBe(title);
+
+    otherRun.resolve({ cards: [] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(statusBarState.text).toBe('Panda Zap: idle');
+  });
+
   it('refuses media cleanup while a sync is in flight', async () => {
     const harness = await createHarness();
     const mediaProbe = vi.fn();
