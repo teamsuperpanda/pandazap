@@ -602,6 +602,42 @@ describe('note rename migration', () => {
     expect(reloaded.settings.pendingTagMigrations).toEqual([]);
   });
 
+  it('persists and resumes a verified legacy note whose cards are not reported', async () => {
+    const migration = { fromPath: 'folder/note.md', toPath: 'other/renamed.md' };
+    const content = 'Q: Q\nA: A';
+    const harness = createHarness({ [migration.toPath]: content });
+    const plugin = await loadPlugin(harness);
+    plugin.settings.pendingTagMigrations = [migration];
+    const legacyTag = legacySourceTag(migration.fromPath);
+    addAnkiNote(anki, 11, ['panda-zap', legacyTag], 'folder::note');
+    anki.omitNoteCards = true;
+    anki.failActions.add('updateNoteTags');
+
+    expect(await plugin.flushPendingTagMigrations()).toMatchObject([
+      { ...migration, legacyCheckpoint: { notes: [{ noteId: 11, cardIds: [] }] } },
+    ]);
+    expect(plugin.settings.pendingTagMigrations).toMatchObject([
+      { ...migration, legacyCheckpoint: { notes: [{ noteId: 11, cardIds: [] }] } },
+    ]);
+    expect(anki.notes[0].tags).toEqual(['panda-zap', legacyTag]);
+    expect(anki.requests.map(({ action }) => action)).not.toContain('changeDeck');
+    const saved: unknown = saveData.mock.lastCall?.[0];
+    expect(saved).toMatchObject({
+      pendingTagMigrations: [
+        { ...migration, legacyCheckpoint: { notes: [{ noteId: 11, cardIds: [] }] } },
+      ],
+    });
+
+    anki.failActions.clear();
+    anki.requests.length = 0;
+    loadData.mockResolvedValue(JSON.parse(JSON.stringify(saved)));
+    const reloaded = await loadPlugin(harness);
+
+    expect(anki.requests.map(({ action }) => action)).not.toContain('changeDeck');
+    expect(anki.notes[0].tags).toEqual(['panda-zap', sourceTag(migration.toPath)]);
+    expect(reloaded.settings.pendingTagMigrations).toEqual([]);
+  });
+
   it('does not move legacy cards when saving their verified IDs fails', async () => {
     const migration = { fromPath: 'folder/note.md', toPath: 'other/renamed.md' };
     const plugin = await loadPlugin(createHarness({ [migration.toPath]: 'Q: Q\nA: A' }));

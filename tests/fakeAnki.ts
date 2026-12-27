@@ -23,6 +23,8 @@ export interface FakeCard {
 export interface FakeAnkiState {
   /** Active profile name, when the AnkiConnect implementation reports it. */
   profile?: string;
+  /** Simulates a response that omits the cards list for notes. */
+  omitNoteCards?: boolean;
   notes: FakeNote[];
   cards: FakeCard[];
   media: string[];
@@ -144,7 +146,7 @@ export function installFakeAnki(
                 Back: { value: note.back },
               },
               tags: [...note.tags],
-              cards: [...note.cards],
+              ...(state.omitNoteCards ? {} : { cards: [...note.cards] }),
             }))
         );
       }

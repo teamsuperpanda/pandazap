@@ -127,6 +127,26 @@ describe('normalizeSettings', () => {
     ]);
   });
 
+  it('keeps a verified cardless legacy note identity through normalization', () => {
+    const checkpoint = {
+      notes: [{ noteId: 11, profile: null, cardIds: [], fieldsHash: 'a'.repeat(64) }],
+      endpoint: 'http://localhost:8765/',
+      oldDeck: 'Old',
+      newDeck: 'New',
+    };
+    const normalized = normalizeSettings({
+      pendingTagMigrations: [
+        { fromPath: 'old/a.md', toPath: 'new/a.md', legacyCheckpoint: checkpoint },
+      ],
+    });
+    expect(normalized.pendingTagMigrations).toEqual([
+      { fromPath: 'old/a.md', toPath: 'new/a.md', legacyCheckpoint: checkpoint },
+    ]);
+    expect(normalizeSettings(normalized).pendingTagMigrations).toEqual(
+      normalized.pendingTagMigrations
+    );
+  });
+
   it.each([
     ['an empty note list', { notes: [] }],
     [
@@ -154,10 +174,6 @@ describe('normalizeSettings', () => {
     [
       'duplicate card IDs',
       { notes: [{ noteId: 11, profile: null, cardIds: [11, 11], fieldsHash: 'a'.repeat(64) }] },
-    ],
-    [
-      'empty card IDs',
-      { notes: [{ noteId: 11, profile: null, cardIds: [], fieldsHash: 'a'.repeat(64) }] },
     ],
     [
       'a non-positive note ID',
