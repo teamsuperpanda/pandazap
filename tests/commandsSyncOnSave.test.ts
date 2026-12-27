@@ -111,6 +111,7 @@ import PandaZapPlugin from '../src/main';
 import { MarkdownView, TFile } from 'obsidian';
 import type { Menu, TAbstractFile } from 'obsidian';
 import { AnkiConnector } from '../src/sync/AnkiConnector';
+import { pluginNoteQuery } from '../src/sync/ankiSearch';
 import { legacySourceTag, sourceTag } from '../src/sync/sourceTags';
 import {
   DEFAULT_SETTINGS,
@@ -995,7 +996,7 @@ describe('sync on save', () => {
             body: JSON.stringify({
               action: 'findNotes',
               version: 6,
-              params: { query: `tag:panda-zap tag:${noteTag}` },
+              params: { query: pluginNoteQuery({ sourceTag: noteTag }) },
             }),
           })
         );
@@ -1011,9 +1012,19 @@ describe('sync on save', () => {
         lookup.resolve({ status: 200, json: { result: [1], error: null } });
         await vi.advanceTimersByTimeAsync(0);
 
-        // The ownership lookup must be the only request, including no card or
-        // media writes after it returns.
-        expect(requestUrl).toHaveBeenCalledTimes(1);
+        // The ownership lookup (findNotes then notesInfo) must be the only
+        // requests, including no card or media writes after it returns.
+        expect(requestUrl).toHaveBeenCalledTimes(2);
+        expect(requestUrl).toHaveBeenNthCalledWith(
+          2,
+          expect.objectContaining({
+            body: JSON.stringify({
+              action: 'notesInfo',
+              version: 6,
+              params: { notes: [1] },
+            }),
+          })
+        );
         expect(status).not.toHaveBeenCalled();
         expect(notices).toHaveLength(0);
       } finally {
