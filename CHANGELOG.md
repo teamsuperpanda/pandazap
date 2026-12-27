@@ -2,6 +2,9 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+- Fixed: sync, sync on save, and note renames find the right Anki cards when source tags or deck names contain search characters such as parentheses and underscores.
+
 ## [1.3.1] - 2026-12-20
 - Updated development dependencies to their latest compatible releases.
 - Security advisories for Vite and minimatch no longer affect the dependency tree.
