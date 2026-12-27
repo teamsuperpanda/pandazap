@@ -1,4 +1,4 @@
-import { App, TFile } from 'obsidian';
+import { App } from 'obsidian';
 import {
   AnkiCard,
   PandaZapSettings,
@@ -12,6 +12,7 @@ import {
   SyncResult,
   SyncRunOptions,
   SourceTagMigrationResult,
+  PreparedMedia,
   describeConnection,
 } from './types';
 import {
@@ -47,14 +48,12 @@ import { parseNoteHeader } from './noteHeader';
 import { fieldsMatch, normalizeField, normalizeHtmlField } from './fieldComparison';
 import { stableHash } from './hashUtils';
 import { AnkiConnectClient, isNetworkError, isTimeoutError } from './AnkiConnectClient';
-import {
-  resolveImageSource,
-  readImageFileToBase64,
-  downloadImageToBase64,
-  extractMediaFilenames,
-  getStoredMediaFilename,
-  getStoredMediaFilenameForSource,
-} from './imageUtils';
+import { extractMediaFilenames, prepareImageMedia } from './imageUtils';
+
+function appendImage(answer: string, filename: string): string {
+  const image = `<img src="${filename}">`;
+  return answer ? `${answer}<br>${image}` : image;
+}
 
 export class AnkiConnector {
   private settings: PandaZapSettings;
@@ -166,26 +165,18 @@ export class AnkiConnector {
           const ni = existingEntry.raw;
           const front = (ni?.fields?.Front?.value ?? '').trim();
           const back = (ni?.fields?.Back?.value ?? '').trim();
-          const qTrim = (card.question || '').trim();
-
           let match = false;
-
-          if (fieldsMatch(front, qTrim)) {
-            if (card.image) {
-              const storedFilename = notePath
-                ? getStoredMediaFilename(this.app, card.image, notePath)
-                : null;
-              const expectedBack = storedFilename
-                ? card.answer
-                  ? `${card.answer}<br><img src="${storedFilename}">`
-                  : `<img src="${storedFilename}">`
-                : card.answer;
-              match = Boolean(storedFilename) && fieldsMatch(back, expectedBack || '');
-            } else {
-              const aTrim = (card.answer || '').trim();
-              if (fieldsMatch(back, aTrim)) {
-                match = true;
+          if (fieldsMatch(front, card.question)) {
+            if (card.image && notePath) {
+              try {
+                const media = await prepareImageMedia(this.app, card.image, notePath);
+                match = fieldsMatch(back, appendImage(card.answer, media.filename));
+              } catch {
+                // An unreadable image cannot establish a match. A sync can
+                // still report its error per card rather than blocking preview.
               }
+            } else if (!card.image) {
+              match = fieldsMatch(back, card.answer);
             }
           }
 
@@ -332,16 +323,41 @@ export class AnkiConnector {
           continue;
         }
 
-        let finalBack = card.answer;
+        let media: PreparedMedia | undefined;
+        let imageError: string | undefined;
         if (card.image && notePath) {
           try {
-            const storedFilename = await this.uploadImageToAnki(card.image, notePath);
-            if (storedFilename) {
-              if (finalBack) {
-                finalBack += `<br><img src="${storedFilename}">`;
-              } else {
-                finalBack = `<img src="${storedFilename}">`;
-              }
+            media = await prepareImageMedia(this.app, card.image, notePath);
+          } catch (e: unknown) {
+            imageError = e instanceof Error ? e.message : 'Unknown error';
+          }
+        }
+
+        let finalBack = media ? appendImage(card.answer, media.filename) : card.answer;
+        const current = await this.findFreshExistingCard(card, deckName, notePath, noteContent);
+        const front = (current?.fields.Front?.value ?? '').trim();
+        const back = (current?.fields.Back?.value ?? '').trim();
+        const frontMatches = !!current && fieldsMatch(front, card.question);
+        const identical = imageError === undefined && frontMatches && fieldsMatch(back, finalBack);
+        const protectedEdit =
+          current &&
+          (skipConflicts || !this.settings.overwriteAnkiEdits) &&
+          this.isExternallyEdited(current, front, back);
+
+        if (protectedEdit && !identical) {
+          results.push({ card, status: 'conflict', deckName, reason: 'changed in Anki' });
+          continue;
+        }
+        if (imageError !== undefined) {
+          results.push({ card, status: 'image-failed', reason: imageError });
+          continue;
+        }
+        if (media && !protectedEdit) {
+          try {
+            // An identical note does not need a media write unless its file
+            // went missing. Keep the existing ability to restore that file.
+            if (!identical || !(await this.hasMediaFile(media.filename))) {
+              finalBack = appendImage(card.answer, await this.uploadImageToAnki(media));
             }
           } catch (e: unknown) {
             const msg = e instanceof Error ? e.message : 'Unknown error';
@@ -350,21 +366,20 @@ export class AnkiConnector {
           }
         }
 
-        const updateStatus = await this.updateExistingCard(
-          card,
-          deckName,
-          finalBack,
-          notePath,
-          noteContent,
-          skipConflicts
-        );
-
-        if (updateStatus.status === 'updated') {
-          results.push({ card, status: 'updated', deckName });
-        } else if (updateStatus.status === 'identical') {
-          results.push({ card, status: 'skipped-identical', deckName });
-        } else if (updateStatus.status === 'conflict') {
-          results.push({ card, status: 'conflict', deckName, reason: 'changed in Anki' });
+        if (current) {
+          if (frontMatches && fieldsMatch(back, finalBack)) {
+            // Record the fingerprint without rewriting fields that already match.
+            await this.ensureNoteTags(
+              current.noteId,
+              current,
+              notePath,
+              this.syncTagFor(front, back)
+            );
+            results.push({ card, status: 'skipped-identical', deckName });
+          } else {
+            await this.updateExistingCard(current, card, finalBack, notePath);
+            results.push({ card, status: 'updated', deckName });
+          }
         } else {
           try {
             parseNoteId(
@@ -434,77 +449,43 @@ export class AnkiConnector {
     return result;
   }
 
-  private async updateExistingCard(
+  private async findFreshExistingCard(
     card: AnkiCard,
     deckName: string,
-    backContentOverride?: string,
     notePath?: string,
-    noteContent?: string,
-    skipConflicts = false
-  ): Promise<{ status: 'updated' | 'identical' | 'conflict' | 'missing' }> {
-    await this.prefetchNotesForDeck(deckName);
-    const cached = this.selectCacheEntry(card, notePath, deckName, noteContent);
-    const noteId = cached?.noteId;
+    noteContent?: string
+  ): Promise<NoteCacheEntry | null> {
+    const cached = await this.findExistingCard(card, deckName, notePath, noteContent);
+    if (!cached) return null;
+    // Refresh after reading the image but before any media or note writes.
+    // The preview may still be holding fields and tags from before an Anki edit.
+    const [fresh] = parseNotesInfo(
+      await this.ankiConnectRequest('notesInfo', { notes: [cached.noteId] })
+    );
+    return fresh ? { noteId: fresh.noteId, fields: fresh.fields, raw: fresh } : null;
+  }
 
-    const targetBack = backContentOverride !== undefined ? backContentOverride : card.answer;
-
-    if (noteId && cached) {
-      // Re-read this note first: an edit made in Anki while the dialog sat open
-      // must still be detected, and its tag list must not be replaced from a
-      // stale analysis snapshot.
-      const [freshNote] = parseNotesInfo(
-        await this.ankiConnectRequest('notesInfo', { notes: [noteId] })
-      );
-      if (!freshNote) return { status: 'missing' };
-      const current: NoteCacheEntry = {
-        noteId: freshNote.noteId,
-        fields: freshNote.fields,
-        raw: freshNote,
-      };
-
-      const front = (current.fields.Front?.value ?? '').trim();
-      const back = (current.fields.Back?.value ?? '').trim();
-      const qTrim = (card.question || '').trim();
-      const aTrim = (targetBack || '').trim();
-
-      if (fieldsMatch(front, qTrim) && fieldsMatch(back, aTrim)) {
-        // The note already holds this content. Record the fingerprint so the
-        // next edit made in Anki can be detected, without rewriting the fields.
-        await this.ensureNoteTags(noteId, current, notePath, this.syncTagFor(front, back));
-        return { status: 'identical' };
-      }
-
-      // The stored fingerprint records the Front and Back the plugin last
-      // pushed. A different one means the note was edited directly in Anki.
-      if (this.isExternallyEdited(current, front, back)) {
-        if (skipConflicts || !this.settings.overwriteAnkiEdits) {
-          // Skip the card and leave the note, its fields and its tag untouched.
-          return { status: 'conflict' };
-        }
-      }
-
-      parseNullResult(
-        await this.ankiConnectRequest('updateNoteFields', {
-          note: {
-            id: noteId,
-            fields: {
-              Front: card.question,
-              Back: targetBack,
-            },
-          },
-        }),
-        'note update result'
-      );
-      await this.ensureNoteTags(
-        noteId,
-        current,
-        notePath,
-        this.syncTagFor(card.question, targetBack)
-      );
-      return { status: 'updated' };
-    }
-
-    return { status: 'missing' };
+  private async updateExistingCard(
+    current: NoteCacheEntry,
+    card: AnkiCard,
+    back: string,
+    notePath?: string
+  ): Promise<void> {
+    parseNullResult(
+      await this.ankiConnectRequest('updateNoteFields', {
+        note: {
+          id: current.noteId,
+          fields: { Front: card.question, Back: back },
+        },
+      }),
+      'note update result'
+    );
+    await this.ensureNoteTags(
+      current.noteId,
+      current,
+      notePath,
+      this.syncTagFor(card.question, back)
+    );
   }
 
   /** Fingerprint tag recording the Front and Back the plugin last pushed. */
@@ -882,28 +863,16 @@ export class AnkiConnector {
     return deleted;
   }
 
-  private async uploadImageToAnki(imagePath: string, notePath: string): Promise<string | null> {
-    const source = resolveImageSource(this.app, imagePath, notePath);
-    if (!source) throw new Error(`Could not resolve image path: ${imagePath}`);
-
-    let base64: string;
-    if (typeof source === 'string') {
-      base64 = await downloadImageToBase64(source);
-    } else if (source instanceof TFile) {
-      base64 = await readImageFileToBase64(this.app, source);
-    } else {
-      return null;
-    }
-
-    const safeFilename = getStoredMediaFilenameForSource(source, notePath);
-
-    const result = parseMediaName(
-      await this.ankiConnectRequest('storeMediaFile', {
-        filename: safeFilename,
-        data: base64,
-      })
+  private async hasMediaFile(filename: string): Promise<boolean> {
+    const names = parseStringArray(
+      await this.ankiConnectRequest('getMediaFilesNames', { pattern: filename }),
+      'media file names'
     );
-    return result;
+    return names.includes(filename);
+  }
+
+  private async uploadImageToAnki(media: PreparedMedia): Promise<string> {
+    return parseMediaName(await this.ankiConnectRequest('storeMediaFile', { ...media }));
   }
 
   private async prefetchNotesForDeck(deckName: string): Promise<void> {

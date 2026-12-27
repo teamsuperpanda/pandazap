@@ -169,6 +169,11 @@ export function installFakeAnki(
         const matcher = new RegExp(`^${pattern}$`);
         return ok(state.media.filter((name) => matcher.test(name)));
       }
+      case 'storeMediaFile': {
+        const filename = stringParam(request.params, 'filename');
+        if (!state.media.includes(filename)) state.media.push(filename);
+        return ok(filename);
+      }
       case 'deleteMediaFile': {
         const filename = stringParam(request.params, 'filename');
         state.media = state.media.filter((name) => name !== filename);

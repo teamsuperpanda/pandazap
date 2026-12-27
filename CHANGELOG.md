@@ -2,6 +2,9 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+- Fixed: syncing a replacement image no longer changes the image on an Anki card skipped because it was edited in Anki.
+
 ## [1.3.1] - 2026-12-20
 - Updated development dependencies to their latest compatible releases.
 - Security advisories for Vite and minimatch no longer affect the dependency tree.
