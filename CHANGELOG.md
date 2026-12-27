@@ -3,19 +3,22 @@
 All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
-- Fixed: renaming a note with older Anki cards can now resume if the deck move succeeds but updating the source tag fails.
-- Fixed: if a card cannot be saved to Anki, Panda Zap keeps the old cards and review history for that Obsidian note. Confirmed deletions for other notes can still proceed unless multiple notes claim the same Anki card.
-- Fixed: syncing a replacement image no longer changes the image on an Anki card skipped because it was edited in Anki.
-- Fixed: image uploads no longer overwrite a same-named media file edited in Anki, and a card edited or removed during an upload is reported as a conflict.
-- Fixed: turning off sync on save stops pending runs without showing a new sync status.
-- Fixed: deleting a note during a silent sync clears its status without clearing another note's status.
-- Fixed: unfinished Markdown image links no longer freeze card extraction.
-- Fixed: sync, sync on save, and note renames find the right Anki cards when source tags or deck names contain search characters such as parentheses and underscores. Child tags do not count as a match for a note's source tag.
-- Fixed: confirmed deletions are checked again just before syncing them to Anki. Notes that no longer match the preview are kept until you preview and confirm again.
-- Fixed: syncing notes with colliding legacy source tags no longer updates or offers to delete another note's Anki cards. Cards whose ownership cannot be established are left alone with a warning.
-- Fixed: deleting one of two notes with colliding legacy source tags keeps their legacy cards unresolved, so the surviving note cannot claim them.
-- Fixed: syncing a card whose Front matches another note's card now reports it as skipped with a reason instead of relying on Anki's duplicate rejection.
-- Fixed: renaming a note whose deck override changed still finds legacy cards in the previous shared deck when their ownership can be proven.
+
+## [1.3.2] - 2026-12-27
+
+### Fixed
+- If a replacement card cannot be saved, Panda Zap keeps the old cards and their review history. Confirmed deletions for unrelated notes can still proceed.
+- Confirmed deletions are checked against the current Anki collection. If a card no longer matches the preview, Panda Zap keeps it until you preview and confirm again.
+- Older source tags shared by multiple Obsidian notes no longer let one note update or delete another note's cards. Panda Zap warns when it cannot establish ownership, and deleting one source note does not let the other claim those cards.
+- Renames can find older cards left in a previous shared deck when ownership is clear. If the deck move succeeds but updating the source tag fails, Panda Zap can resume the rename on the next sync.
+- Sync and renames handle special characters in Anki deck names and source tags. Child tags no longer count as exact source-tag matches.
+- Sync no longer overwrites same-named media edited in Anki or replaces the image on a card skipped because of an Anki edit. A card edited or removed during an upload is reported as a conflict.
+- Turning off sync on save cancels pending runs. Deleting a note during a silent sync clears only that note's status.
+- Unfinished Markdown image links no longer freeze card extraction.
+- A card whose Front matches another note's card is reported as skipped with a reason.
+
+### Maintenance
+- Updated the TypeScript ESLint development packages to 8.77.0.
 
 ## [1.3.1] - 2026-12-20
 - Updated development dependencies to their latest compatible releases.
