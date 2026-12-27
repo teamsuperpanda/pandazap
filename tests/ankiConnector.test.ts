@@ -23,6 +23,7 @@ import {
 import { REQUEST_TIMEOUT_MS, RETRY_BACKOFF_BASE_MS, SYNC_HASH_TAG_PREFIX } from '../src/constants';
 import { sanitizeMediaFilename } from '../src/sync/imageUtils';
 import { installFakeAnki } from './fakeAnki';
+import { deletionCandidate } from './deletionCandidate';
 
 const settings = { ...DEFAULT_SETTINGS, useNoteBased: true };
 const deckSettings = { ...DEFAULT_SETTINGS, useNoteBased: false };
@@ -227,7 +228,7 @@ describe('AnkiConnector', () => {
       'mine.md',
       'Q: Q\nA: A',
       true,
-      [11]
+      [deletionCandidate(11, 'mine.md')]
     );
 
     expect(result.cards).toEqual([
@@ -245,17 +246,21 @@ describe('AnkiConnector', () => {
     requestUrl.mockImplementation(async (options: { body: string }) => {
       const action = parseRequest(options.body).action;
       if (action === 'version') return response(6);
-      if (action === 'createDeck') return response(1);
+      if (action === 'findNotes') return response([11]);
+      if (action === 'notesInfo')
+        return response([note(11, 'Old', 'A', ['panda-zap', sourceTag('mine.md')])]);
       if (action === 'deleteNotes') return response(true);
       throw new Error(`Unexpected action: ${action}`);
     });
 
-    const result = await new AnkiConnector(settings, app).syncCards(
+    const connector = new AnkiConnector(settings, app);
+    const analysis = await connector.analyzeSyncOperation([], 'mine.md');
+    const result = await connector.syncCards(
       [],
       'mine.md',
       'Q: Q\nA: A',
       true,
-      [11]
+      analysis.cardsToDelete
     );
 
     expect(result.deletion).toEqual({
@@ -457,7 +462,8 @@ describe('AnkiConnector', () => {
           queryOf(body).endsWith(pluginNoteQuery({ sourceTag: hashedTag })) ? [] : [42]
         );
       }
-      if (body.action === 'notesInfo') return response([note(42, 'Q', 'A', [legacyTag])]);
+      if (body.action === 'notesInfo')
+        return response([note(42, 'Q', 'A', ['panda-zap', legacyTag])]);
       if (body.action === 'updateNoteTags') {
         expect(body.params).toMatchObject({ note: 42 });
         expect(body.params?.tags).toContain(hashedTag);
@@ -527,7 +533,7 @@ describe('AnkiConnector', () => {
       }
       if (request.action === 'notesInfo') {
         return response([
-          note(11, 'Removed', 'answer', [mineTag]),
+          note(11, 'Removed', 'answer', ['panda-zap', mineTag]),
           note(22, 'Kept', 'answer', [otherTag]),
         ]);
       }
@@ -544,8 +550,14 @@ describe('AnkiConnector', () => {
       pluginNoteQuery({ deckName: 'Default', sourceTag: mineTag })
     );
 
-    const result = await connector.syncCards([], 'mine.md', undefined, true, [11]);
-    expect(result.deletion).toEqual({ deletedCount: 1, failed: false });
+    const result = await connector.syncCards(
+      [],
+      'mine.md',
+      undefined,
+      true,
+      analysis.cardsToDelete
+    );
+    expect(result.deletion).toEqual({ deletedCount: 1, failed: false, deletedIds: [11] });
     expect(requests('deleteNotes').map((request) => request.params?.notes)).toEqual([[11]]);
   });
 
@@ -618,7 +630,7 @@ describe('AnkiConnector', () => {
       if (request.action === 'version') return response(6);
       if (request.action === 'findNotes') return response([11]);
       if (request.action === 'notesInfo') {
-        return response([note(11, 'Removed', 'answer', [hashedTag])]);
+        return response([note(11, 'Removed', 'answer', ['panda-zap', hashedTag])]);
       }
       if (request.action === 'deleteNotes') return response(null);
       throw new Error(`Unexpected action: ${request.action}`);
@@ -632,83 +644,82 @@ describe('AnkiConnector', () => {
     expect(queries.join(' ')).not.toContain('deck:');
     expect(analysis.cardsToDelete.map((card) => card.existingCardId)).toEqual([11]);
 
-    const result = await connector.syncCards([], 'mine.md', 'Nothing left here', true, [11]);
-    expect(result.deletion).toEqual({ deletedCount: 1, failed: false });
+    const result = await connector.syncCards(
+      [],
+      'mine.md',
+      'Nothing left here',
+      true,
+      analysis.cardsToDelete
+    );
+    expect(result.deletion).toEqual({ deletedCount: 1, failed: false, deletedIds: [11] });
     expect(requests('deleteNotes').map((request) => request.params?.notes)).toEqual([[11]]);
     // A deletion-only sync must not leave an empty deck behind.
     expect(requestUrl.mock.calls.map(actionOf)).not.toContain('createDeck');
   });
 
-  it('does not re-analyse deletions when the confirmed ID list is empty', async () => {
-    requestUrl.mockImplementation(async (options: { body: string }) => {
-      const request = parseRequest(options.body);
-      if (request.action === 'version') return response(6);
-      throw new Error(`Unexpected action: ${request.action}`);
-    });
+  it.each([undefined, []])(
+    'does not re-analyse without confirmed deletion snapshots (%j)',
+    async (confirmed) => {
+      requestUrl.mockImplementation(async (options: { body: string }) => {
+        const request = parseRequest(options.body);
+        if (request.action === 'version') return response(6);
+        throw new Error(`Unexpected action: ${request.action}`);
+      });
 
-    const result = await new AnkiConnector(settings, app).syncCards(
-      [],
-      'mine.md',
-      'Nothing left here',
-      true,
-      []
-    );
+      const result = await new AnkiConnector(settings, app).syncCards(
+        [],
+        'mine.md',
+        'Nothing left here',
+        true,
+        confirmed
+      );
 
-    expect(result.deletion).toBeUndefined();
-    expect(requestUrl.mock.calls.map(actionOf)).toEqual(['version']);
-  });
+      expect(result.deletion).toBeUndefined();
+      expect(requestUrl.mock.calls.map(actionOf)).toEqual(['version']);
+    }
+  );
 
-  it('deletes exactly the immutable IDs supplied from confirmation', async () => {
+  it('does not delete a newly discovered candidate that was never confirmed', async () => {
     const connector = new AnkiConnector(settings, app);
-    const mineSourceTag = sourceTag('mine.md');
-    const confirmedIds = Object.freeze([11]);
-
-    requestUrl.mockImplementation(async (options: { body: string }) => {
-      const body = JSON.parse(options.body) as {
-        action: string;
-        params?: { query?: string; notes?: string[] };
-      };
-      if (body.action === 'version') return response(6);
-      if (body.action === 'createDeck') return response(1);
-      if (body.action === 'findNotes') return response([22]);
-      if (body.action === 'notesInfo') return response([note(22, 'Q', 'A', [mineSourceTag])]);
-      if (body.action === 'updateNoteTags') return response(null);
-      if (body.action === 'deleteNotes') {
-        expect(body.params?.notes).toEqual([11]);
-        return response(null);
-      }
-      throw new Error(`Unexpected action: ${body.action}`);
+    const notePath = 'mine.md';
+    const tags = ['panda-zap', sourceTag(notePath)];
+    const anki = installFakeAnki(requestUrl, {
+      notes: [{ noteId: 11, front: 'Old', back: 'A', tags, cards: [] }],
     });
+    const analysis = await connector.analyzeSyncOperation([], notePath);
+    const confirmed = Object.freeze(analysis.cardsToDelete);
+    anki.notes.push({ noteId: 22, front: 'New', back: 'A', tags, cards: [] });
 
-    const result = await connector.syncCards(
-      [{ question: 'Q', answer: 'A' }],
-      'mine.md',
-      'Q: Q\nA: A',
-      true,
-      confirmedIds
-    );
+    const result = await connector.syncCards([], notePath, undefined, true, confirmed);
 
-    expect(result.deletion).toEqual({ deletedCount: 1, failed: false });
+    expect(result.deletion).toEqual({ deletedCount: 1, failed: false, deletedIds: [11] });
     expect(formatSyncResult(result)).toContain('Deleted 1 notes from Anki');
-    expect(confirmedIds).toEqual([11]);
-    expect(requestUrl.mock.calls.filter((call) => actionOf(call) === 'findNotes')).toHaveLength(1);
+    expect(anki.notes.map((entry) => entry.noteId)).toEqual([22]);
+    expect(anki.requests.slice(-2)).toEqual([
+      expect.objectContaining({ action: 'notesInfo', params: { notes: [11] } }),
+      expect.objectContaining({ action: 'deleteNotes', params: { notes: [11] } }),
+    ]);
   });
 
   it('reports a failed deletion instead of a silent success', async () => {
     requestUrl.mockImplementation(async (options: { body: string }) => {
       const action = parseRequest(options.body).action;
       if (action === 'version') return response(6);
-      if (action === 'createDeck') return response(1);
+      if (action === 'findNotes') return response([11]);
+      if (action === 'notesInfo')
+        return response([note(11, 'Old', 'A', ['panda-zap', sourceTag('mine.md')])]);
       if (action === 'deleteNotes') return response(null, 'delete failed');
       throw new Error(`Unexpected action: ${action}`);
     });
 
-    const result = await new AnkiConnector(settings, app).syncCards(
+    const connector = new AnkiConnector(settings, app);
+    const analysis = await connector.analyzeSyncOperation([], 'mine.md');
+    const result = await connector.syncCards(
       [],
       'mine.md',
       'Q: Q\nA: A',
       true,
-      [11]
+      analysis.cardsToDelete
     );
 
     expect(result.deletion).toEqual({ deletedCount: 0, failed: true, reason: 'delete failed' });
@@ -792,13 +803,11 @@ describe('AnkiConnector', () => {
     const replacement = { question: 'Renamed question', answer: 'Answer', image: 'image.png' };
     const analysis = await connector.analyzeSyncOperation([replacement], path);
     expect(analysis.cardsToAdd.map(({ card }) => card)).toEqual([replacement]);
-    const confirmedIds = analysis.cardsToDelete.flatMap(({ existingCardId }) =>
-      existingCardId === undefined ? [] : [existingCardId]
-    );
-    expect(confirmedIds).toEqual([11]);
+    const confirmed = analysis.cardsToDelete;
+    expect(confirmed.map(({ existingCardId }) => existingCardId)).toEqual([11]);
 
     anki.failActions.add('storeMediaFile');
-    const result = await connector.syncCards([replacement], path, undefined, true, confirmedIds);
+    const result = await connector.syncCards([replacement], path, undefined, true, confirmed);
 
     expect(result.cards).toEqual([
       { card: replacement, status: 'image-failed', reason: 'storeMediaFile failed' },
@@ -1374,7 +1383,7 @@ describe('AnkiConnector', () => {
       'mine.md',
       'Q: Q\nA: A',
       true,
-      [11],
+      [deletionCandidate(11)],
       false,
       {
         abort,

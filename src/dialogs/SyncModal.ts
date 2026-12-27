@@ -6,6 +6,7 @@ import {
   createSyncContext,
   SyncResult,
   describeConnection,
+  describeStaleDeletions,
   describeSyncModalStatus,
   describeSyncResultNotice,
   formatSyncCardResult,
@@ -87,7 +88,7 @@ export class SyncModal extends Modal {
           plugin.syncCardsToAnki(
             request.deleteConfirmed,
             context,
-            request.confirmedDeletionIds,
+            request.confirmedDeletions,
             request.runOptions
           ),
         syncBatch: (request) =>
@@ -95,7 +96,7 @@ export class SyncModal extends Modal {
             plugin.syncBatchCards(
               batch,
               request.deleteConfirmed,
-              request.confirmedDeletionIdsByNote,
+              request.confirmedDeletionsByNote,
               request.runOptions
             )
           ),
@@ -331,11 +332,25 @@ export class SyncModal extends Modal {
   /** Close control for a finished or failed run, which has no action buttons. */
   private renderCloseButton(): void {
     const group = this.resultsEl.createDiv('panda-zap-button-group');
+    if (this.controller.result?.deletion?.staleCount) {
+      const refresh = group.createEl('button', {
+        text: 'Refresh preview',
+        cls: 'panda-zap-btn panda-zap-btn-primary',
+      });
+      refresh.onclick = () => {
+        void this.refreshPreview();
+      };
+    }
     const closeBtn = group.createEl('button', {
       text: 'Close',
       cls: 'panda-zap-btn panda-zap-btn-secondary',
     });
     closeBtn.onclick = () => this.close();
+  }
+
+  private async refreshPreview(): Promise<void> {
+    await this.controller.retryAnalysis();
+    if (!this.closed && this.controller.canPreview) this.showPreview();
   }
 
   private get isSyncFailed(): boolean {
@@ -419,6 +434,10 @@ export class SyncModal extends Modal {
         text: `Failed to delete notes: ${result.deletion.reason ?? 'Unknown error'}`,
       });
     }
+    if (result.deletion?.staleCount) {
+      const item = resultsList.createDiv('panda-zap-result-item');
+      item.createSpan({ text: describeStaleDeletions(result.deletion.staleCount) });
+    }
     for (const message of describeWithheldDeletions(result)) {
       const item = resultsList.createDiv('panda-zap-result-item');
       item.createSpan({ text: message });
@@ -438,7 +457,10 @@ export class SyncModal extends Modal {
       });
     }
 
-    // Show deletion details if deletions were actually performed
+    // Show only the deletions that were actually performed. Withheld and
+    // ambiguous IDs never reached Anki, and stale snapshots were not deleted.
+    const deletedIds = new Set(result.deletion?.deletedIds);
+    const deletedCount = result.deletion?.deletedCount ?? 0;
     const withheldIds = new Set([
       ...(result.withheldDeletionIds ?? []),
       ...(result.ambiguousDeletionIds ?? []),
@@ -449,20 +471,20 @@ export class SyncModal extends Modal {
     if (
       result.deletion &&
       !result.deletion.failed &&
-      result.deletion.deletedCount > 0 &&
+      deletedCount > 0 &&
       cardsToDelete.length > 0
     ) {
       const deletedSection = this.resultsEl.createDiv('panda-zap-deleted-section');
       deletedSection.createEl('h4', {
-        text: `Deleted notes (${result.deletion.deletedCount})`,
+        text: `Deleted notes (${deletedCount})`,
       });
       const deletedList = deletedSection.createDiv('panda-zap-results-list');
-      cardsToDelete.forEach((cd) => {
+      for (const candidate of cardsToDelete) {
+        const { existingCardId: id, card } = candidate;
+        if (!deletedIds.has(id)) continue;
         const item = deletedList.createDiv('panda-zap-result-item');
-        const id = cd.existingCardId ?? 'unknown-id';
-        const q = cd.card && cd.card.question ? cd.card.question : '<no question>';
-        item.createSpan({ text: `Deleted: ${q} (id: ${id})` });
-      });
+        item.createSpan({ text: `Deleted: ${card.question} (id: ${id})` });
+      }
     }
   }
 
@@ -491,6 +513,10 @@ export class SyncModal extends Modal {
       case 'disposed':
         return;
       case 'unavailable':
+        if (outcome.reason === 'stale-deletions') {
+          new Notice('Refresh the deletion preview before syncing again.');
+          return;
+        }
         new Notice(
           outcome.reason === 'connection'
             ? 'Cannot sync: no connection to Anki'

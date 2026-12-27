@@ -19,6 +19,7 @@ vi.mock('obsidian', () => ({
 import { PreviewModal } from '../src/dialogs/PreviewModal';
 import { DEFAULT_SETTINGS, type CardSyncInfo, type SyncAnalysis } from '../src/sync/types';
 import { installObsidianDom } from './obsidianDom';
+import { deletionCandidate } from './deletionCandidate';
 
 function card(overrides: Partial<CardSyncInfo> = {}): CardSyncInfo {
   return {
@@ -68,7 +69,7 @@ describe('PreviewModal', () => {
         cardsToAdd: [card(), card()],
         cardsToUpdate: [card()],
         cardsInConflict: [card()],
-        cardsToDelete: [card()],
+        cardsToDelete: [deletionCandidate(11)],
         totalCards: 5,
       })
     );

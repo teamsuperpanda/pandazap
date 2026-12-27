@@ -10,6 +10,7 @@ import {
   SyncAnalysis,
   SyncContext,
   CardSyncInfo,
+  DeletionCandidate,
   BatchSyncContext,
   createSyncContext,
   createBatchSyncContext,
@@ -20,6 +21,7 @@ import {
   PendingTagMigration,
   SourceTagMigrationResult,
   describeConnection,
+  describeStaleDeletions,
   describeSyncResultNotice,
 } from './sync/types';
 import { extractQACardsFromText } from './sync/extractionUtils';
@@ -381,9 +383,9 @@ export default class PandaZapPlugin extends Plugin {
         return;
       }
 
-      let confirmedDeletionIdsByNote: ReadonlyMap<string, readonly number[]> | undefined;
+      let confirmedDeletionsByNote: ReadonlyMap<string, readonly DeletionCandidate[]> | undefined;
       if (analysis.cardsToDelete.length > 0) {
-        const confirmed = await this.confirmDirectDeletions(analysis, bContext.notePaths);
+        const confirmed = await this.confirmDirectDeletions(analysis);
         if (!confirmed) {
           new Notice('Sync cancelled');
           return;
@@ -391,17 +393,26 @@ export default class PandaZapPlugin extends Plugin {
         if (this.unloaded) return;
         // The confirmation dialog can stay open while other work starts.
         if (this.syncBlockedByOtherWork()) return;
-        confirmedDeletionIdsByNote = confirmed;
+        confirmedDeletionsByNote = confirmed;
       }
 
       const result = await this.syncBatchCards(
         bContext,
-        confirmedDeletionIdsByNote !== undefined,
-        confirmedDeletionIdsByNote,
+        confirmedDeletionsByNote !== undefined,
+        confirmedDeletionsByNote,
         { abort }
       );
       if (this.unloaded) return;
-      new Notice(abort.cancelled ? 'Sync cancelled' : describeSyncResultNotice(result));
+      if (abort.cancelled) {
+        const staleCount = result.deletion?.staleCount ?? 0;
+        new Notice(
+          staleCount > 0
+            ? `Sync cancelled. ${describeStaleDeletions(staleCount)}`
+            : 'Sync cancelled'
+        );
+      } else {
+        new Notice(describeSyncResultNotice(result));
+      }
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : 'Unknown error';
       // The migration guard already reported why this note cannot sync.
@@ -420,24 +431,20 @@ export default class PandaZapPlugin extends Plugin {
 
   /**
    * One confirmation for every deletion the direct sync analysed. Returns the
-   * per-note confirmed IDs, or null when the user cancelled.
+   * per-note confirmed snapshots, or null when the user cancelled.
    */
   private async confirmDirectDeletions(
-    analysis: SyncAnalysis,
-    notePaths: readonly string[]
-  ): Promise<ReadonlyMap<string, readonly number[]> | null> {
-    const byNote = new Map<string, number[]>();
+    analysis: SyncAnalysis
+  ): Promise<ReadonlyMap<string, readonly DeletionCandidate[]> | null> {
+    const byNote = new Map<string, DeletionCandidate[]>();
     for (const card of analysis.cardsToDelete) {
-      if (card.existingCardId === undefined) continue;
-      const notePath = card.notePath ?? notePaths[0];
-      if (!notePath) continue;
-      const ids = byNote.get(notePath) ?? [];
-      ids.push(card.existingCardId);
-      byNote.set(notePath, ids);
+      const list = byNote.get(card.notePath) ?? [];
+      list.push(card);
+      byNote.set(card.notePath, list);
     }
     if (byNote.size === 0) return new Map();
 
-    const cardCount = [...byNote.values()].reduce((sum, ids) => sum + ids.length, 0);
+    const cardCount = analysis.cardsToDelete.length;
     const affected = [...byNote.keys()];
     const editedCount = analysis.cardsToDelete.filter((card) => card.externallyEdited).length;
     const editedNote =
@@ -448,10 +455,11 @@ export default class PandaZapPlugin extends Plugin {
       affected.length === 1
         ? `This will delete ${cardCount} cards from Anki that were removed from "${noteName(affected[0])}".${editedNote} Proceed?`
         : `This will delete ${cardCount} cards from ${affected.length} notes that were removed from your notes.${editedNote} Proceed?`;
-    const items =
-      affected.length > 1
-        ? affected.map((notePath) => `${noteName(notePath)} (${byNote.get(notePath)?.length ?? 0})`)
-        : undefined;
+    const labels = markerLabels(this.settings);
+    const items = analysis.cardsToDelete.map(({ card, notePath, externallyEdited }) => {
+      const edited = externallyEdited ? ' (changed in Anki)' : '';
+      return `${noteName(notePath)}${edited}: ${labels.q}: ${card.question} / ${labels.a}: ${card.answer}`;
+    });
     const confirmed = await new ConfirmModal(this.app, {
       title: 'Confirm deletion',
       message,
@@ -995,7 +1003,7 @@ export default class PandaZapPlugin extends Plugin {
     }
     const allCardsToAdd: CardSyncInfo[] = [];
     const allCardsToUpdate: CardSyncInfo[] = [];
-    const allCardsToDelete: CardSyncInfo[] = [];
+    const allCardsToDelete: DeletionCandidate[] = [];
     const allCardsInConflict: CardSyncInfo[] = [];
     let totalCards = 0;
 
@@ -1013,7 +1021,6 @@ export default class PandaZapPlugin extends Plugin {
         });
       tag(analysis.cardsToAdd);
       tag(analysis.cardsToUpdate);
-      tag(analysis.cardsToDelete);
       tag(analysis.cardsInConflict);
       allCardsToAdd.push(...analysis.cardsToAdd);
       allCardsToUpdate.push(...analysis.cardsToUpdate);
@@ -1033,7 +1040,7 @@ export default class PandaZapPlugin extends Plugin {
   async syncBatchCards(
     bContext: BatchSyncContext,
     deleteConfirmed: boolean = false,
-    confirmedDeletionIdsByNote?: ReadonlyMap<string, readonly number[]>,
+    confirmedDeletionsByNote?: ReadonlyMap<string, readonly DeletionCandidate[]>,
     runOptions?: SyncRunOptions
   ): Promise<SyncResult> {
     await this.ensureTagMigrationsApplied(bContext.notePaths);
@@ -1055,10 +1062,10 @@ export default class PandaZapPlugin extends Plugin {
       // A shared Anki ID must not be deleted by one source if another source
       // would keep it. Exclude all multiply claimed IDs before any note syncs.
       const ambiguousIds = new Set<number>();
-      if (deleteConfirmed && confirmedDeletionIdsByNote && !abort?.cancelled) {
+      if (deleteConfirmed && confirmedDeletionsByNote && !abort?.cancelled) {
         const seenIds = new Set<number>();
-        for (const ids of confirmedDeletionIdsByNote.values()) {
-          for (const id of new Set(ids)) {
+        for (const candidates of confirmedDeletionsByNote.values()) {
+          for (const id of new Set(candidates.map((candidate) => candidate.existingCardId))) {
             if (seenIds.has(id)) ambiguousIds.add(id);
             seenIds.add(id);
           }
@@ -1085,15 +1092,17 @@ export default class PandaZapPlugin extends Plugin {
         // A note with no confirmed deletions must receive an explicit empty list.
         // Passing undefined would let the connector re-analyse and delete notes
         // the user never saw in the confirmation.
-        const confirmedDeletionIds = confirmedDeletionIdsByNote
-          ? (confirmedDeletionIdsByNote.get(notePath) ?? []).filter((id) => !ambiguousIds.has(id))
+        const confirmedDeletions = confirmedDeletionsByNote
+          ? (confirmedDeletionsByNote.get(notePath) ?? []).filter(
+              (candidate) => !ambiguousIds.has(candidate.existingCardId)
+            )
           : undefined;
         const noteResult = await this.ankiConnector.syncCards(
           context.cards,
           notePath,
           context.noteContent,
           deleteConfirmed,
-          confirmedDeletionIds,
+          confirmedDeletions,
           true,
           noteOptions
         );
@@ -1103,12 +1112,19 @@ export default class PandaZapPlugin extends Plugin {
         }
         if (noteResult.deletion) {
           const previous = result.deletion;
+          const staleCount = (previous?.staleCount ?? 0) + (noteResult.deletion.staleCount ?? 0);
+          const deletedIds = [
+            ...(previous?.deletedIds ?? []),
+            ...(noteResult.deletion.deletedIds ?? []),
+          ];
           result.deletion = {
             deletedCount: (previous?.deletedCount ?? 0) + noteResult.deletion.deletedCount,
             failed: Boolean(previous?.failed) || noteResult.deletion.failed,
             reason:
               [previous?.reason, noteResult.deletion.reason].filter(Boolean).join('; ') ||
               undefined,
+            ...(staleCount > 0 ? { staleCount } : {}),
+            ...(deletedIds.length > 0 ? { deletedIds } : {}),
           };
         }
         noteStart += context.cards.length;
@@ -1138,7 +1154,7 @@ export default class PandaZapPlugin extends Plugin {
   async syncCardsToAnki(
     deleteConfirmed: boolean = false,
     context?: SyncContext,
-    confirmedDeletionIds?: readonly number[],
+    confirmedDeletions?: readonly DeletionCandidate[],
     runOptions?: SyncRunOptions
   ): Promise<SyncResult> {
     const syncContext = context ?? this.captureSyncContext();
@@ -1150,7 +1166,7 @@ export default class PandaZapPlugin extends Plugin {
         syncContext.notePath,
         syncContext.noteContent,
         deleteConfirmed,
-        confirmedDeletionIds,
+        confirmedDeletions,
         false,
         runOptions
       );
