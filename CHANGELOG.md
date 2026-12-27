@@ -3,7 +3,14 @@
 All notable changes to this project will be documented in this file.
 
 ## Unreleased
-- Confirmed deletions are checked again just before syncing them to Anki. Notes that no longer match the preview are kept until you preview and confirm again.
+- Fixed: if a card cannot be saved to Anki, Panda Zap keeps the old cards and review history for that Obsidian note. Confirmed deletions for other notes can still proceed unless multiple notes claim the same Anki card.
+- Fixed: syncing a replacement image no longer changes the image on an Anki card skipped because it was edited in Anki.
+- Fixed: image uploads no longer overwrite a same-named media file edited in Anki, and a card edited or removed during an upload is reported as a conflict.
+- Fixed: turning off sync on save stops pending runs without showing a new sync status.
+- Fixed: deleting a note during a silent sync clears its status without clearing another note's status.
+- Fixed: unfinished Markdown image links no longer freeze card extraction.
+- Fixed: sync, sync on save, and note renames find the right Anki cards when source tags or deck names contain search characters such as parentheses and underscores. Child tags do not count as a match for a note's source tag.
+- Fixed: confirmed deletions are checked again just before syncing them to Anki. Notes that no longer match the preview are kept until you preview and confirm again.
 
 ## [1.3.1] - 2026-12-20
 - Updated development dependencies to their latest compatible releases.

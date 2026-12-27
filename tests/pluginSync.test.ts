@@ -32,13 +32,14 @@ import PandaZapPlugin from '../src/main';
 import { SyncModal } from '../src/dialogs/SyncModal';
 import { SyncModalController } from '../src/dialogs/SyncModalController';
 import { AnkiConnector } from '../src/sync/AnkiConnector';
-import { sourceTag } from '../src/sync/sourceTags';
+import { legacySourceTag, sourceTag } from '../src/sync/sourceTags';
 import { stableHash } from '../src/sync/hashUtils';
 import { SYNC_HASH_TAG_PREFIX } from '../src/constants';
 import {
   DEFAULT_SETTINGS,
   createBatchSyncContext,
   createSyncContext,
+  describeSyncResultNotice,
   type PandaZapSettings,
   type SyncRunOptions,
 } from '../src/sync/types';
@@ -557,6 +558,125 @@ describe('batch deletion in a shared default deck', () => {
     expect(controller.result?.deletion).toMatchObject({ deletedIds: [12] });
     expect(anki.notes.map((note) => note.noteId)).not.toContain(12);
   });
+  it('keeps only the failed source note’s confirmed deletions', async () => {
+    const { plugin, anki } = sharedDeckPlugin();
+    const bContext = createBatchSyncContext(
+      new Map([
+        [
+          'one.md',
+          createSyncContext([{ question: 'One question', answer: 'Updated answer' }], 'one.md'),
+        ],
+        [
+          'two.md',
+          createSyncContext(
+            [{ question: 'Two question', answer: 'Two answer' }],
+            'two.md',
+            twoContent
+          ),
+        ],
+      ])
+    );
+    const analysis = await plugin.analyzeBatchSyncOperation(bContext);
+    const confirmed = new Map(analysis.cardsToDelete.map((card) => [card.notePath, [card]]));
+    anki.failActions.add('updateNoteFields');
+
+    const result = await plugin.syncBatchCards(bContext, true, confirmed);
+
+    expect(result.cards.map(({ status }) => status)).toEqual(['failed', 'skipped-identical']);
+    expect(result.withheldDeletionIds).toEqual([12]);
+    expect(result.deletion).toMatchObject({ deletedCount: 1, failed: false });
+    expect(describeSyncResultNotice(result)).toContain(
+      '1 deleted. Withheld 1 confirmed deletion because a card could not be saved.'
+    );
+    expect(
+      anki.requests
+        .filter(({ action }) => action === 'deleteNotes')
+        .map(({ params }) => params?.notes)
+    ).toEqual([[22]]);
+    expect(anki.notes.map(({ noteId }) => noteId)).toEqual([11, 12, 21]);
+  });
+});
+
+describe('confirmed batch deletions with overlapping source claims', () => {
+  it.each([true, false])(
+    'keeps a shared legacy Anki note when a replacement fails (failed source first: %s)',
+    async (failedFirst) => {
+      const firstPath = 'folder/one.md';
+      const secondPath = 'folder_one.md';
+      const legacyTag = legacySourceTag(firstPath);
+      expect(legacySourceTag(secondPath)).toBe(legacyTag);
+      const anki = installFakeAnki(requestUrl, {
+        notes: [
+          {
+            noteId: 11,
+            front: 'Old question with review history',
+            back: 'Answer',
+            tags: ['panda-zap', legacyTag],
+            cards: [110],
+          },
+          {
+            noteId: 22,
+            front: 'Unambiguously owned old question',
+            back: 'Answer',
+            tags: ['panda-zap', sourceTag(secondPath)],
+            cards: [220],
+          },
+        ],
+        cards: [
+          { cardId: 110, note: 11, deckName: 'Default' },
+          { cardId: 220, note: 22, deckName: 'Default' },
+        ],
+      });
+      const app = {
+        metadataCache: { getFirstLinkpathDest: () => null },
+      } as unknown as ConstructorParameters<typeof AnkiConnector>[1];
+      const plugin = createPlugin(new AnkiConnector(DEFAULT_SETTINGS, app) as never);
+      const failedSync = createSyncContext(
+        [{ question: 'First replacement', answer: 'Answer', image: 'missing.png' }],
+        firstPath,
+        'Deck:: Default'
+      );
+      const successfulSync = createSyncContext(
+        [{ question: 'Second replacement', answer: 'Answer' }],
+        secondPath,
+        'Deck:: Default'
+      );
+      const sources = [
+        [firstPath, failedSync],
+        [secondPath, successfulSync],
+      ] as const;
+      const batch = createBatchSyncContext(new Map(failedFirst ? sources : [...sources].reverse()));
+      // Confirm both notes' deletion candidates directly, including a duplicate
+      // ID. Execution must stay safe when notes claim the same Anki note.
+      const firstAnalysis = await plugin.analyzeSyncOperation(failedSync);
+      const secondAnalysis = await plugin.analyzeSyncOperation(successfulSync);
+      const duplicate22 = secondAnalysis.cardsToDelete.filter(
+        (candidate) => candidate.existingCardId === 22
+      );
+      const confirmed = new Map([
+        [firstPath, Object.freeze(firstAnalysis.cardsToDelete)],
+        [secondPath, Object.freeze([...secondAnalysis.cardsToDelete, ...duplicate22])],
+      ]);
+
+      const result = await plugin.syncBatchCards(batch, true, confirmed);
+
+      expect(result.cards.map(({ status }) => status)).toEqual(
+        failedFirst ? ['image-failed', 'added'] : ['added', 'image-failed']
+      );
+      expect(result.ambiguousDeletionIds).toEqual([11]);
+      expect(result.deletion).toMatchObject({ deletedCount: 1, failed: false });
+      expect(describeSyncResultNotice(result)).toContain(
+        '1 deleted. Withheld 1 confirmed deletion because multiple Obsidian notes claimed the same Anki note.'
+      );
+      expect(
+        anki.requests
+          .filter(({ action }) => action === 'deleteNotes')
+          .map(({ params }) => params?.notes)
+      ).toEqual([[22]]);
+      expect(anki.notes.map(({ noteId }) => noteId)).toEqual([11, 23]);
+      expect(anki.cards.map(({ cardId }) => cardId)).toContain(110);
+    }
+  );
 });
 
 describe('batch dialog capture failure', () => {

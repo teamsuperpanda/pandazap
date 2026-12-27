@@ -58,14 +58,14 @@ export default class PandaZapPlugin extends Plugin {
   private syncInFlight = new Set<string>();
   /** Paths edited while their silent run was still in flight. */
   private silentSyncAgain = new Set<string>();
-  /** Abort tokens for silent runs, cancelled when the plugin unloads. */
+  /** Abort tokens for silent runs, including their preflight checks. */
   private silentSyncAborts = new Map<string, SyncAbortToken>();
   /** Abort tokens for direct runs, cancelled when the plugin unloads. */
   private directSyncAborts = new Map<string, SyncAbortToken>();
   /** Session cache of whether a note already has Anki notes. */
   private noteHasCardsCache = new Map<string, boolean>();
   private syncStatusItem: HTMLElement | null = null;
-  private syncStatusText = '';
+  private syncStatus: { text: string; notePath?: string } = { text: '' };
   private syncStatusError: { key: string; notePath: string; shownAt: number } | null = null;
 
   async onload() {
@@ -159,7 +159,7 @@ export default class PandaZapPlugin extends Plugin {
       })
     );
 
-    // A deleted note can no longer be the source of a status bar error.
+    // A deleted note can no longer own the sync status.
     this.registerEvent(
       this.app.vault.on('delete', (file) => {
         if (file instanceof TFile && file.extension === 'md') this.handleNoteDeleted(file.path);
@@ -501,8 +501,8 @@ export default class PandaZapPlugin extends Plugin {
     if (abort) abort.cancelled = true;
     const directAbort = this.directSyncAborts.get(notePath);
     if (directAbort) directAbort.cancelled = true;
-    if (this.syncStatusError?.notePath !== notePath) return;
-    this.clearSyncStatusError();
+    if (this.syncStatusError?.notePath === notePath) this.clearSyncStatusError();
+    if (this.syncStatus.notePath !== notePath) return;
     this.setSyncStatus(
       this.settings.syncOnSave ? 'Panda Zap: idle' : '',
       this.settings.syncOnSave ? 'Sync on save is active' : ''
@@ -539,14 +539,21 @@ export default class PandaZapPlugin extends Plugin {
       return;
     }
     this.syncInFlight.add(notePath);
+    const abort: SyncAbortToken = { cancelled: false };
+    this.silentSyncAborts.set(notePath, abort);
     try {
-      await this.syncNoteSilently(notePath);
+      await this.syncNoteSilently(notePath, abort);
     } catch (error: unknown) {
-      this.reportSilentSyncFailure(notePath, error);
+      if (this.canContinueSilentSync(abort)) this.reportSilentSyncFailure(notePath, error);
     } finally {
+      this.silentSyncAborts.delete(notePath);
       this.syncInFlight.delete(notePath);
       this.runDeferredSilentSync(notePath);
     }
+  }
+
+  private canContinueSilentSync(abort: SyncAbortToken): boolean {
+    return !abort.cancelled && !this.unloaded && this.settings.syncOnSave;
   }
 
   /** Runs one more silent sync when an edit landed during the previous run. */
@@ -561,20 +568,22 @@ export default class PandaZapPlugin extends Plugin {
    * touched, and deletion is disabled by passing an explicit empty confirmed
    * deletion list.
    */
-  private async syncNoteSilently(notePath: string): Promise<void> {
-    if (this.unloaded) return;
+  private async syncNoteSilently(notePath: string, abort: SyncAbortToken): Promise<void> {
     // Honour a changed URL or port before any probe or write.
     this.ankiConnector.updateSettings(this.settings);
-    if ((await this.hasBlockingTagMigration(notePath)) || this.unloaded) return;
+    const blockedByRename = await this.hasBlockingTagMigration(notePath);
+    if (blockedByRename || !this.canContinueSilentSync(abort)) return;
 
     const context = await this.captureSyncContextForPath(notePath);
-    if (this.unloaded || !context || context.cards.length === 0) return;
-    if (!(await this.hasCardsInAnki(notePath, context.noteContent))) return;
-    if (this.unloaded) return;
+    if (!this.canContinueSilentSync(abort) || !context || context.cards.length === 0) return;
+    const hasCards = await this.hasCardsInAnki(notePath, context.noteContent);
+    if (!hasCards || !this.canContinueSilentSync(abort)) return;
 
-    this.setSyncStatus(`Panda Zap: syncing ${noteName(notePath)}`, `Syncing ${notePath} to Anki`);
-    const abort: SyncAbortToken = { cancelled: false };
-    this.silentSyncAborts.set(notePath, abort);
+    this.setSyncStatus(
+      `Panda Zap: syncing ${noteName(notePath)}`,
+      `Syncing ${notePath} to Anki`,
+      notePath
+    );
     try {
       const result = await this.ankiConnector.syncCards(
         context.cards,
@@ -589,7 +598,7 @@ export default class PandaZapPlugin extends Plugin {
         // setting allows a manual sync to do so.
         { abort, skipConflicts: true }
       );
-      if (this.unloaded || !this.settings.syncOnSave) return;
+      if (!this.canContinueSilentSync(abort)) return;
       const failed = result.cards.filter(
         (card) => card.status === 'failed' || card.status === 'image-failed'
       );
@@ -603,13 +612,13 @@ export default class PandaZapPlugin extends Plugin {
       if (changedInAnki > 0) {
         this.setSyncStatus(
           `Panda Zap: ${changedInAnki} changed in Anki`,
-          `${changedInAnki} ${plural(changedInAnki, 'card')} for ${notePath} changed in Anki and were left alone`
+          `${changedInAnki} ${plural(changedInAnki, 'card')} for ${notePath} changed in Anki and were left alone`,
+          notePath
         );
         return;
       }
       this.setSyncStatus('Panda Zap: idle', 'Sync on save is active');
     } finally {
-      this.silentSyncAborts.delete(notePath);
       this.ankiConnector.invalidateCache();
     }
   }
@@ -643,17 +652,16 @@ export default class PandaZapPlugin extends Plugin {
     return createSyncContext(cards, notePath, content);
   }
 
-  private setSyncStatus(text: string, tooltip: string): void {
+  private setSyncStatus(text: string, tooltip: string, notePath?: string): void {
     // The item is created during onload; after unload Obsidian owns its removal.
     if (this.unloaded || !this.syncStatusItem) return;
     this.syncStatusItem.setText(text);
     this.syncStatusItem.setAttribute('aria-label', tooltip);
     this.syncStatusItem.setAttribute('title', tooltip);
-    this.syncStatusText = text;
+    this.syncStatus = { text, notePath };
   }
 
   private reportSilentSyncFailure(notePath: string, error: unknown): void {
-    if (this.unloaded) return;
     const message = error instanceof Error ? error.message : 'Unknown error';
     const key = `${notePath}\0${message}`;
     const now = Date.now();
@@ -665,8 +673,8 @@ export default class PandaZapPlugin extends Plugin {
     const shownAt = this.syncStatusError && repeated ? this.syncStatusError.shownAt : now;
     this.syncStatusError = { key, notePath, shownAt };
     const text = `Panda Zap: sync failed - ${noteName(notePath)}`;
-    if (repeated && this.syncStatusText === text) return;
-    this.setSyncStatus(text, `Last sync on save for ${notePath} failed: ${message}`);
+    if (repeated && this.syncStatus.notePath === notePath && this.syncStatus.text === text) return;
+    this.setSyncStatus(text, `Last sync on save for ${notePath} failed: ${message}`, notePath);
   }
 
   private clearSyncStatusError(): void {
@@ -1051,6 +1059,19 @@ export default class PandaZapPlugin extends Plugin {
     }
 
     try {
+      // A shared Anki ID must not be deleted by one source if another source
+      // would keep it. Exclude all multiply claimed IDs before any note syncs.
+      const ambiguousIds = new Set<number>();
+      if (deleteConfirmed && confirmedDeletionsByNote && !abort?.cancelled) {
+        const seenIds = new Set<number>();
+        for (const candidates of confirmedDeletionsByNote.values()) {
+          for (const id of new Set(candidates.map((candidate) => candidate.existingCardId))) {
+            if (seenIds.has(id)) ambiguousIds.add(id);
+            seenIds.add(id);
+          }
+        }
+        if (ambiguousIds.size > 0) result.ambiguousDeletionIds = [...ambiguousIds];
+      }
       let noteStart = 0;
       for (const [notePath, context] of bContext.contexts) {
         if (abort?.cancelled) break;
@@ -1068,8 +1089,13 @@ export default class PandaZapPlugin extends Plugin {
                   : undefined,
               }
             : undefined;
+        // A note with no confirmed deletions must receive an explicit empty list.
+        // Passing undefined would let the connector re-analyse and delete notes
+        // the user never saw in the confirmation.
         const confirmedDeletions = confirmedDeletionsByNote
-          ? (confirmedDeletionsByNote.get(notePath) ?? [])
+          ? (confirmedDeletionsByNote.get(notePath) ?? []).filter(
+              (candidate) => !ambiguousIds.has(candidate.existingCardId)
+            )
           : undefined;
         const noteResult = await this.ankiConnector.syncCards(
           context.cards,
@@ -1081,6 +1107,9 @@ export default class PandaZapPlugin extends Plugin {
           noteOptions
         );
         result.cards.push(...noteResult.cards);
+        if (noteResult.withheldDeletionIds?.length) {
+          (result.withheldDeletionIds ??= []).push(...noteResult.withheldDeletionIds);
+        }
         if (noteResult.deletion) {
           const previous = result.deletion;
           const staleCount = (previous?.staleCount ?? 0) + (noteResult.deletion.staleCount ?? 0);

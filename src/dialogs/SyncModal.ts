@@ -10,6 +10,7 @@ import {
   describeSyncModalStatus,
   describeSyncResultNotice,
   formatSyncCardResult,
+  describeWithheldDeletions,
 } from '../sync/types';
 import { ANKI_CONNECT_VERSION } from '../constants';
 import { PreviewModal } from './PreviewModal';
@@ -437,6 +438,10 @@ export class SyncModal extends Modal {
       const item = resultsList.createDiv('panda-zap-result-item');
       item.createSpan({ text: describeStaleDeletions(result.deletion.staleCount) });
     }
+    for (const message of describeWithheldDeletions(result)) {
+      const item = resultsList.createDiv('panda-zap-result-item');
+      item.createSpan({ text: message });
+    }
 
     if (skipped.length > 0) {
       const section = new CollapsibleSection(this.resultsEl, {
@@ -452,15 +457,29 @@ export class SyncModal extends Modal {
       });
     }
 
+    // Show only the deletions that were actually performed. Withheld and
+    // ambiguous IDs never reached Anki, and stale snapshots were not deleted.
     const deletedIds = new Set(result.deletion?.deletedIds);
     const deletedCount = result.deletion?.deletedCount ?? 0;
-    if (deletedCount > 0) {
+    const withheldIds = new Set([
+      ...(result.withheldDeletionIds ?? []),
+      ...(result.ambiguousDeletionIds ?? []),
+    ]);
+    const cardsToDelete = (this.controller.analysis?.cardsToDelete ?? []).filter(
+      ({ existingCardId }) => existingCardId === undefined || !withheldIds.has(existingCardId)
+    );
+    if (
+      result.deletion &&
+      !result.deletion.failed &&
+      deletedCount > 0 &&
+      cardsToDelete.length > 0
+    ) {
       const deletedSection = this.resultsEl.createDiv('panda-zap-deleted-section');
       deletedSection.createEl('h4', {
         text: `Deleted notes (${deletedCount})`,
       });
       const deletedList = deletedSection.createDiv('panda-zap-results-list');
-      for (const candidate of this.controller.analysis?.cardsToDelete ?? []) {
+      for (const candidate of cardsToDelete) {
         const { existingCardId: id, card } = candidate;
         if (!deletedIds.has(id)) continue;
         const item = deletedList.createDiv('panda-zap-result-item');

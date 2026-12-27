@@ -6,6 +6,12 @@ export interface AnkiCard {
   image?: string;
 }
 
+/** Content-derived filename and the exact base64 bytes to upload under it. */
+export interface PreparedMedia {
+  filename: string;
+  data: string;
+}
+
 /** Shape of a single note returned by Anki Connect's notesInfo action */
 export interface AnkiNoteInfo {
   /** Numeric note ID, as Anki Connect returns it. */
@@ -154,6 +160,10 @@ export interface SyncDeletionResult {
 export interface SyncResult {
   cards: SyncCardResult[];
   deletion?: SyncDeletionResult;
+  /** Confirmed deletions not attempted because a card from their source note could not be saved. */
+  withheldDeletionIds?: number[];
+  /** Confirmed Anki note IDs claimed by more than one source in the batch. */
+  ambiguousDeletionIds?: number[];
 }
 
 /**
@@ -279,6 +289,24 @@ export function formatSyncResult(result: SyncResult): string[] {
     if (deletedCount > 0) lines.push(`Deleted ${deletedCount} notes from Anki`);
     if (staleCount) lines.push(describeStaleDeletions(staleCount));
   }
+  lines.push(...describeWithheldDeletions(result));
+  return lines;
+}
+
+export function describeWithheldDeletions(result: SyncResult): string[] {
+  const lines: string[] = [];
+  const writeFailures = result.withheldDeletionIds?.length ?? 0;
+  const ambiguous = result.ambiguousDeletionIds?.length ?? 0;
+  if (writeFailures > 0) {
+    lines.push(
+      `Withheld ${writeFailures} confirmed ${writeFailures === 1 ? 'deletion' : 'deletions'} because a card could not be saved.`
+    );
+  }
+  if (ambiguous > 0) {
+    lines.push(
+      `Withheld ${ambiguous} confirmed ${ambiguous === 1 ? 'deletion' : 'deletions'} because multiple Obsidian notes claimed the same Anki note.`
+    );
+  }
   return lines;
 }
 
@@ -312,18 +340,20 @@ export function describeSyncResultNotice(
   const deletionFailedNote = result.deletion?.failed ? '; deletion failed' : '';
   const staleCount = result.deletion?.staleCount ?? 0;
   const staleNote = staleCount > 0 ? `. ${describeStaleDeletions(staleCount)}` : '';
+  const withheldMessages = describeWithheldDeletions(result);
+  const deletionWithheldNote = withheldMessages.length ? `. ${withheldMessages.join(' ')}` : '';
   // Reported apart from ordinary skips, so an Anki edit is never hidden in a count.
   const conflictNote = conflicts > 0 ? `, ${conflicts} changed in Anki` : '';
   const summary = `${succeeded} succeeded, ${failed} failed, ${skipped} skipped${conflictNote}`;
 
   if (progress?.cancelled) {
-    return `Cancelled after ${progress.done} of ${progress.total} cards: ${summary}${deletionNote}${deletionFailedNote}${staleNote}`;
+    return `Cancelled after ${progress.done} of ${progress.total} cards: ${summary}${deletionNote}${deletionFailedNote}${staleNote}${deletionWithheldNote}`;
   }
   if (total > 0 && failed === total) {
-    return `Sync failed: ${failed} of ${total} cards failed${deletionNote}${deletionFailedNote}${staleNote}`;
+    return `Sync failed: ${failed} of ${total} cards failed${deletionNote}${deletionFailedNote}${staleNote}${deletionWithheldNote}`;
   }
-  if (failed > 0 || result.deletion?.failed || staleCount > 0) {
-    return `Sync completed with issues: ${summary}${deletionNote}${deletionFailedNote}${staleNote}`;
+  if (failed > 0 || result.deletion?.failed || staleCount > 0 || withheldMessages.length > 0) {
+    return `Sync completed with issues: ${summary}${deletionNote}${deletionFailedNote}${staleNote}${deletionWithheldNote}`;
   }
   return `Sync completed: ${succeeded} succeeded, ${skipped} skipped${conflictNote}${deletionNote}`;
 }

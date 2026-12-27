@@ -131,7 +131,7 @@ Panda Zap converts Markdown notes from the Obsidian vault into Anki flashcards. 
 
 **Name:** imageUtils
 
-**Description:** Resolves image paths from Obsidian vault (wikilinks, Markdown syntax, raw paths) or downloads from HTTP(S). Converts to base64, removes data URI prefix, and uploads to Anki's media collection via `storeMediaFile`. Dual FNV-like hash (14 characters) in filenames prevents collisions. Rejects files larger than 10 MB.
+**Description:** Resolves image paths from Obsidian vault (wikilinks, Markdown syntax, raw paths) or downloads from HTTP(S). Uses a truncated SHA-256 digest of the source identity and bytes to name the file, so replacing an image at the same path leaves its old file intact. Preview reads image bytes without uploading. Sync checks for Anki edits before uploading base64 data via `storeMediaFile`; unprotected cards still pointing to a legacy path-only filename switch to the new filename on their next sync. Rejects files larger than 10 MB.
 
 **Orphaned media cleanup:** The "Clean up orphaned media" command lists `pandazap_*` files with `getMediaFilesNames`, subtracts filenames referenced by any `panda-zap` note field (reading every field and only local `<img src>` names), then verifies each remaining candidate against all notes of the collection with a quoted `findNotes` search. Only verified orphans are shown in the confirmation modal. After the user confirms, the same verification runs again immediately before deletion, so a note or sync that references a candidate while the dialog is open keeps the file. A failed query aborts the run without deleting anything. Cleanup and sync are mutually exclusive: cleanup refuses to start while a sync dialog is open, and a sync dialog refuses to open during cleanup.
 
@@ -174,7 +174,7 @@ Panda Zap converts Markdown notes from the Obsidian vault into Anki flashcards. 
 
 **Type:** File system directory
 
-**Purpose:** Stores embedded images with filenames like `pandazap_<14char_hash>_<sanitized_name>.<ext>`.
+**Purpose:** Stores embedded images with filenames like `pandazap_v2_<32char_hash>_<sanitized_name>.<ext>`. Cleanup recognizes both these and older `pandazap_*` filenames.
 
 ## 6. External Integrations / APIs
 
