@@ -962,6 +962,93 @@ describe('sync on save', () => {
     expect(statusBarState.text).toBe('');
   });
 
+  it.each([false, true])(
+    'sends no writes when disabled during the Anki probe (re-enabled: %s)',
+    async (reEnable) => {
+      const harness = await createHarness({
+        'note.md': 'Q: Existing\nA: Changed\n\nQ: New\nA: With image\nI: https://example.com/a.png',
+      });
+      const noteTag = sourceTag('note.md');
+      installFakeAnki(requestUrl, {
+        notes: [
+          {
+            noteId: 1,
+            front: 'Existing',
+            back: 'Old answer',
+            tags: ['panda-zap', noteTag],
+            cards: [10],
+          },
+        ],
+        cards: [{ cardId: 10, note: 1, deckName: 'Default' }],
+      });
+      const lookup = deferred<{ status: number; json: { result: number[]; error: null } }>();
+      requestUrl.mockImplementationOnce(() => lookup.promise);
+      useSettings(harness.plugin, { useNoteBased: false, syncOnSave: true });
+      vi.useFakeTimers();
+      const status = vi.spyOn(statusItem, 'setText');
+
+      try {
+        harness.vaultHandlers.get('modify')?.(harness.file('note.md'));
+        await vi.advanceTimersByTimeAsync(SYNC_ON_SAVE_DEBOUNCE_MS);
+        expect(requestUrl).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            body: JSON.stringify({
+              action: 'findNotes',
+              version: 6,
+              params: { query: `tag:panda-zap tag:${noteTag}` },
+            }),
+          })
+        );
+
+        harness.plugin.settings.syncOnSave = false;
+        await harness.plugin.saveSettings();
+        if (reEnable) {
+          harness.plugin.settings.syncOnSave = true;
+          await harness.plugin.saveSettings();
+        }
+        status.mockClear();
+
+        lookup.resolve({ status: 200, json: { result: [1], error: null } });
+        await vi.advanceTimersByTimeAsync(0);
+
+        // The ownership lookup must be the only request, including no card or
+        // media writes after it returns.
+        expect(requestUrl).toHaveBeenCalledTimes(1);
+        expect(status).not.toHaveBeenCalled();
+        expect(notices).toHaveLength(0);
+      } finally {
+        status.mockRestore();
+      }
+    }
+  );
+
+  it('does not report an ownership lookup failure after sync on save is disabled', async () => {
+    const harness = await createHarness({ 'note.md': 'Q: Q\nA: A' });
+    const lookup = deferred<void>();
+    const connector = stubConnector({
+      hasNotesForSourceTag: vi.fn(async () => {
+        await lookup.promise;
+        throw new Error('Anki is down');
+      }),
+    });
+    useConnector(harness.plugin, connector);
+    useSettings(harness.plugin, { syncOnSave: true });
+    vi.useFakeTimers();
+
+    harness.vaultHandlers.get('modify')?.(harness.file('note.md'));
+    await vi.advanceTimersByTimeAsync(SYNC_ON_SAVE_DEBOUNCE_MS);
+    expect(connector.hasNotesForSourceTag).toHaveBeenCalledTimes(1);
+
+    harness.plugin.settings.syncOnSave = false;
+    await harness.plugin.saveSettings();
+    lookup.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(connector.syncCards).not.toHaveBeenCalled();
+    expect(statusBarState.text).toBe('');
+    expect(notices).toHaveLength(0);
+  });
+
   it('clears the error state when sync on save is turned off', async () => {
     const harness = await createHarness({ 'note.md': 'Q: Q\nA: A' });
     const connector = stubConnector({

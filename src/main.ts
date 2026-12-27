@@ -56,7 +56,7 @@ export default class PandaZapPlugin extends Plugin {
   private syncInFlight = new Set<string>();
   /** Paths edited while their silent run was still in flight. */
   private silentSyncAgain = new Set<string>();
-  /** Abort tokens for silent runs, cancelled when the plugin unloads. */
+  /** Abort tokens for silent runs, including their preflight checks. */
   private silentSyncAborts = new Map<string, SyncAbortToken>();
   /** Abort tokens for direct runs, cancelled when the plugin unloads. */
   private directSyncAborts = new Map<string, SyncAbortToken>();
@@ -531,14 +531,21 @@ export default class PandaZapPlugin extends Plugin {
       return;
     }
     this.syncInFlight.add(notePath);
+    const abort: SyncAbortToken = { cancelled: false };
+    this.silentSyncAborts.set(notePath, abort);
     try {
-      await this.syncNoteSilently(notePath);
+      await this.syncNoteSilently(notePath, abort);
     } catch (error: unknown) {
-      this.reportSilentSyncFailure(notePath, error);
+      if (this.canContinueSilentSync(abort)) this.reportSilentSyncFailure(notePath, error);
     } finally {
+      this.silentSyncAborts.delete(notePath);
       this.syncInFlight.delete(notePath);
       this.runDeferredSilentSync(notePath);
     }
+  }
+
+  private canContinueSilentSync(abort: SyncAbortToken): boolean {
+    return !abort.cancelled && !this.unloaded && this.settings.syncOnSave;
   }
 
   /** Runs one more silent sync when an edit landed during the previous run. */
@@ -553,20 +560,18 @@ export default class PandaZapPlugin extends Plugin {
    * touched, and deletion is disabled by passing an explicit empty confirmed
    * deletion list.
    */
-  private async syncNoteSilently(notePath: string): Promise<void> {
-    if (this.unloaded) return;
+  private async syncNoteSilently(notePath: string, abort: SyncAbortToken): Promise<void> {
     // Honour a changed URL or port before any probe or write.
     this.ankiConnector.updateSettings(this.settings);
-    if ((await this.hasBlockingTagMigration(notePath)) || this.unloaded) return;
+    const blockedByRename = await this.hasBlockingTagMigration(notePath);
+    if (blockedByRename || !this.canContinueSilentSync(abort)) return;
 
     const context = await this.captureSyncContextForPath(notePath);
-    if (this.unloaded || !context || context.cards.length === 0) return;
-    if (!(await this.hasCardsInAnki(notePath, context.noteContent))) return;
-    if (this.unloaded) return;
+    if (!this.canContinueSilentSync(abort) || !context || context.cards.length === 0) return;
+    const hasCards = await this.hasCardsInAnki(notePath, context.noteContent);
+    if (!hasCards || !this.canContinueSilentSync(abort)) return;
 
     this.setSyncStatus(`Panda Zap: syncing ${noteName(notePath)}`, `Syncing ${notePath} to Anki`);
-    const abort: SyncAbortToken = { cancelled: false };
-    this.silentSyncAborts.set(notePath, abort);
     try {
       const result = await this.ankiConnector.syncCards(
         context.cards,
@@ -581,7 +586,7 @@ export default class PandaZapPlugin extends Plugin {
         // setting allows a manual sync to do so.
         { abort, skipConflicts: true }
       );
-      if (this.unloaded || !this.settings.syncOnSave) return;
+      if (!this.canContinueSilentSync(abort)) return;
       const failed = result.cards.filter(
         (card) => card.status === 'failed' || card.status === 'image-failed'
       );
@@ -601,7 +606,6 @@ export default class PandaZapPlugin extends Plugin {
       }
       this.setSyncStatus('Panda Zap: idle', 'Sync on save is active');
     } finally {
-      this.silentSyncAborts.delete(notePath);
       this.ankiConnector.invalidateCache();
     }
   }
@@ -645,7 +649,6 @@ export default class PandaZapPlugin extends Plugin {
   }
 
   private reportSilentSyncFailure(notePath: string, error: unknown): void {
-    if (this.unloaded) return;
     const message = error instanceof Error ? error.message : 'Unknown error';
     const key = `${notePath}\0${message}`;
     const now = Date.now();
