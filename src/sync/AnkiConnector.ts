@@ -17,12 +17,12 @@ import {
 } from './types';
 import {
   ANKI_CONNECT_VERSION,
-  PLUGIN_TAG,
   SYNC_HASH_TAG_PREFIX,
   MEDIA_FILENAME_PREFIX,
   REQUEST_TIMEOUT_MS,
 } from '../constants';
 import { buildAnkiConnectUrl } from '../settings';
+import { pluginNoteQuery } from './ankiSearch';
 import {
   parseCardsInfo,
   parseDeckId,
@@ -250,10 +250,6 @@ export class AnkiConnector {
     if (notePath) {
       const extractedQuestions = new Set(cards.map((c) => normalizeField(c.question || '')));
 
-      const findNotes = async (query: string): Promise<number[]> => {
-        return parseNoteIds(await this.ankiConnectRequest('findNotes', { query }));
-      };
-
       const tagsInPlay =
         cards.length === 0
           ? [sourceTag(notePath)]
@@ -264,11 +260,11 @@ export class AnkiConnector {
         // changed, so a deck filter would hide the notes it still owns. Its exact
         // source tag is unique per note and safe to match across decks; the
         // legacy tag can be shared, so it stays out of this path.
-        const query =
-          cards.length === 0
-            ? `tag:${PLUGIN_TAG} tag:${tag}`
-            : `deck:"${deckName}" tag:${PLUGIN_TAG} tag:${tag}`;
-        for (const noteId of await findNotes(query)) noteIds.add(noteId);
+        const query = pluginNoteQuery({
+          deckName: cards.length === 0 ? undefined : deckName,
+          sourceTag: tag,
+        });
+        for (const noteId of await this.findPluginNotes(query)) noteIds.add(noteId);
       }
 
       if (noteIds.size > 0) {
@@ -713,14 +709,16 @@ export class AnkiConnector {
     // Same rule a normal sync uses before trusting a truncated legacy tag.
     const searchLegacy = this.eligibleTags(fromPath, oldDeck, toContent).includes(legacyOldTag);
 
-    const ownedIds = new Set(await this.findPluginNotes(`tag:${PLUGIN_TAG} tag:${hashedOldTag}`));
+    const hashedIds = new Set(
+      await this.findPluginNotes(pluginNoteQuery({ sourceTag: hashedOldTag }))
+    );
     // The legacy tag can name several deep siblings, so only the deck the old
     // path targets can hold this note's own cards.
     const legacyIds = searchLegacy
-      ? await this.findPluginNotes(`deck:"${oldDeck}" tag:${PLUGIN_TAG} tag:${legacyOldTag}`)
+      ? await this.findPluginNotes(pluginNoteQuery({ deckName: oldDeck, sourceTag: legacyOldTag }))
       : [];
 
-    const allIds = [...new Set([...ownedIds, ...legacyIds])];
+    const allIds = [...new Set([...hashedIds, ...legacyIds])];
     if (allIds.length === 0) return { migrated: 0, unresolvedLegacy: false };
 
     const notesInfo = parseNotesInfo(await this.ankiConnectRequest('notesInfo', { notes: allIds }));
@@ -736,7 +734,10 @@ export class AnkiConnector {
 
     // Trusted hashed notes are migrated before the legacy attempt, so a legacy
     // problem never leaves the note's current cards behind.
-    const ownedNotes = notesInfo.filter((note) => ownedIds.has(note.noteId));
+    const ownedNotes = notesInfo.filter(
+      (note) => hashedIds.has(note.noteId) && note.tags?.includes(hashedOldTag)
+    );
+    const ownedIds = new Set(ownedNotes.map((note) => note.noteId));
     let migrated = await this.applySourceTagMigration(ownedNotes, migrationOptions);
 
     const legacyCandidates = this.legacyOwnershipCandidates(
@@ -911,8 +912,10 @@ export class AnkiConnector {
     const deckName = this.getDeckName(notePath, noteContent);
     const tagsInPlay = new Set(this.eligibleTags(notePath, deckName, noteContent));
     for (const tag of tagsInPlay) {
-      const noteIds = await this.findPluginNotes(`tag:${PLUGIN_TAG} tag:${tag}`);
-      if (noteIds.length > 0) return true;
+      const noteIds = await this.findPluginNotes(pluginNoteQuery({ sourceTag: tag }));
+      if (noteIds.length === 0) continue;
+      const notes = parseNotesInfo(await this.ankiConnectRequest('notesInfo', { notes: noteIds }));
+      if (notes.some((note) => note.tags?.includes(tag))) return true;
     }
     return false;
   }
@@ -929,9 +932,7 @@ export class AnkiConnector {
 
   /** Media filenames referenced by any field of any plugin-tagged note. */
   async getReferencedMediaFiles(): Promise<Set<string>> {
-    const noteIds = parseNoteIds(
-      await this.ankiConnectRequest('findNotes', { query: `tag:${PLUGIN_TAG}` })
-    );
+    const noteIds = await this.findPluginNotes(pluginNoteQuery());
     const referenced = new Set<string>();
     if (noteIds.length === 0) return referenced;
 
@@ -1003,8 +1004,7 @@ export class AnkiConnector {
   private async prefetchNotesForDeck(deckName: string): Promise<void> {
     if (this.noteCaches.has(deckName)) return;
     const byFront = new Map<string, NoteCacheEntry[]>();
-    const query = `deck:"${deckName}" tag:${PLUGIN_TAG}`;
-    const noteIds = parseNoteIds(await this.ankiConnectRequest('findNotes', { query }));
+    const noteIds = await this.findPluginNotes(pluginNoteQuery({ deckName }));
 
     if (noteIds.length === 0) {
       this.noteCaches.set(deckName, byFront);

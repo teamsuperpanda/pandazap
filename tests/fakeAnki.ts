@@ -74,9 +74,14 @@ function decksOf(state: FakeAnkiState, note: FakeNote): string[] {
     .map((card) => card.deckName);
 }
 
-/** Anki's `deck:"X"` matches X and its subdecks. */
-function isInDeck(deckName: string, query: string): boolean {
-  return deckName === query || deckName.startsWith(`${query}::`);
+/** Anki treats bare * and _ as wildcards even inside a quoted tag or deck. */
+function searchGlob(value: string, wildcard: string, suffix: string): RegExp {
+  const pattern = value.replace(/\\[\s\S]|[\s\S]/g, (token) => {
+    if (token === '*') return `${wildcard}*`;
+    if (token === '_') return wildcard;
+    return token.replace(/^\\(?=.)/, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  });
+  return new RegExp(`^${pattern}${suffix}`, 'iu');
 }
 
 export function installFakeAnki(
@@ -114,24 +119,22 @@ export function installFakeAnki(
       case 'findNotes': {
         const query = stringParam(request.params, 'query');
         if (state.failFindNotes?.(query)) throw new Error('findNotes failed');
-        // Tag, deck and quoted text filters are honoured, so an over-broad
-        // legacy query fails the tests instead of passing unnoticed.
-        const tags = query
-          .split(/\s+/)
-          .filter((token) => token.startsWith('tag:'))
-          .map((token) => token.slice(4));
-        // The deck argument is quoted too, so remove it before reading the
-        // quoted full-text terms.
-        const deckMatch = query.match(/deck:"([^"]*)"/);
-        const deck = deckMatch?.[1];
-        const textQuery = deckMatch ? query.replace(deckMatch[0], '') : query;
-        const matches: string[] = textQuery.match(/"[^"]*"/g) ?? [];
-        const quoted = matches.map((token) => token.slice(1, -1));
+        const tags: RegExp[] = [];
+        let deck: RegExp | undefined;
+        const quoted: string[] = [];
+        for (const [, key, quotedValue, bareValue] of query.matchAll(
+          /(?:(tag|deck):)?(?:"((?:\\.|[^"\\])*)"|([^\s"()]+))/g
+        )) {
+          const value = quotedValue ?? bareValue;
+          if (key === 'tag') tags.push(searchGlob(value, '\\S', '(?:::|$)'));
+          else if (key === 'deck') deck = searchGlob(value, '.', '(?:::|$)');
+          else if (quotedValue !== undefined) quoted.push(quotedValue);
+        }
         return ok(
           state.notes
-            .filter((note) => tags.every((tag) => note.tags.includes(tag)))
+            .filter((note) => tags.every((tag) => note.tags.some((name) => tag.test(name))))
             .filter((note) => quoted.every((text) => noteText(note).includes(text)))
-            .filter((note) => !deck || decksOf(state, note).some((name) => isInDeck(name, deck)))
+            .filter((note) => !deck || decksOf(state, note).some((name) => deck?.test(name)))
             .map((note) => note.noteId)
         );
       }

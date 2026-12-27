@@ -77,6 +77,7 @@ vi.mock('../src/dialogs/ConfirmModal', () => ({
 import PandaZapPlugin from '../src/main';
 import { TFile } from 'obsidian';
 import { AnkiConnector } from '../src/sync/AnkiConnector';
+import { pluginNoteQuery } from '../src/sync/ankiSearch';
 import { legacySourceTag, sourceTag } from '../src/sync/sourceTags';
 import { DEFAULT_SETTINGS, createSyncContext } from '../src/sync/types';
 import { installFakeAnki, type FakeAnkiState } from './fakeAnki';
@@ -571,7 +572,7 @@ describe('note rename migration', () => {
       { fromPath: 'a/old.md', toPath: 'a/new.md' },
       { fromPath: 'b/old.md', toPath: 'b/new.md' },
     ];
-    anki.failFindNotes = (query) => query.includes(tagA);
+    anki.failFindNotes = (query) => query === pluginNoteQuery({ sourceTag: tagA });
 
     const failed = await plugin.flushPendingTagMigrations();
 
@@ -601,7 +602,7 @@ describe('note rename migration', () => {
       { fromPath: 'a/start.md', toPath: 'a/step.md' },
       { fromPath: 'a/step.md', toPath: 'a/final.md' },
     ];
-    anki.failFindNotes = (query) => query.includes(tagA);
+    anki.failFindNotes = (query) => query === pluginNoteQuery({ sourceTag: tagA });
 
     const failed = await plugin.flushPendingTagMigrations();
 
