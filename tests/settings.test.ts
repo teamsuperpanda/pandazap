@@ -82,9 +82,13 @@ describe('normalizeSettings', () => {
     }
   });
 
-  it('keeps verified legacy note IDs and distinguishes invalid checkpoints from old entries', () => {
+  it('keeps verified legacy note identities and distinguishes invalid checkpoints from old entries', () => {
+    const notes = [
+      { noteId: 11, profile: 'Main', cardIds: [12, 11], fieldsHash: 'a'.repeat(64) },
+      { noteId: 22, profile: null, cardIds: [21, 22], fieldsHash: 'b'.repeat(64) },
+    ];
     const checkpoint = {
-      noteIds: [11, 22, 11],
+      notes,
       endpoint: 'http://localhost:8765/',
       oldDeck: 'Old',
       newDeck: 'New',
@@ -97,7 +101,12 @@ describe('normalizeSettings', () => {
           {
             fromPath: 'old/c.md',
             toPath: 'new/c.md',
-            legacyCheckpoint: { ...checkpoint, noteIds: [11, '22'] },
+            legacyCheckpoint: {
+              endpoint: checkpoint.endpoint,
+              oldDeck: checkpoint.oldDeck,
+              newDeck: checkpoint.newDeck,
+              noteIds: [11, 22],
+            },
           },
         ],
       }).pendingTagMigrations
@@ -106,10 +115,68 @@ describe('normalizeSettings', () => {
       {
         fromPath: 'old/b.md',
         toPath: 'new/b.md',
-        legacyCheckpoint: { ...checkpoint, noteIds: [11, 22] },
+        legacyCheckpoint: {
+          ...checkpoint,
+          notes: [
+            { noteId: 11, profile: 'Main', cardIds: [11, 12], fieldsHash: 'a'.repeat(64) },
+            { noteId: 22, profile: null, cardIds: [21, 22], fieldsHash: 'b'.repeat(64) },
+          ],
+        },
       },
       { fromPath: 'old/c.md', toPath: 'new/c.md', legacyCheckpoint: null },
     ]);
+  });
+
+  it.each([
+    ['an empty note list', { notes: [] }],
+    [
+      'a non-string profile',
+      { notes: [{ noteId: 11, profile: 7, cardIds: [11], fieldsHash: 'a'.repeat(64) }] },
+    ],
+    [
+      'a blank profile',
+      { notes: [{ noteId: 11, profile: '  ', cardIds: [11], fieldsHash: 'a'.repeat(64) }] },
+    ],
+    ['a missing fields hash', { notes: [{ noteId: 11, profile: null, cardIds: [11] }] }],
+    [
+      'a malformed fields hash',
+      { notes: [{ noteId: 11, profile: null, cardIds: [11], fieldsHash: 'abc' }] },
+    ],
+    [
+      'duplicate note IDs',
+      {
+        notes: [
+          { noteId: 11, profile: null, cardIds: [11], fieldsHash: 'a'.repeat(64) },
+          { noteId: 11, profile: null, cardIds: [12], fieldsHash: 'b'.repeat(64) },
+        ],
+      },
+    ],
+    [
+      'duplicate card IDs',
+      { notes: [{ noteId: 11, profile: null, cardIds: [11, 11], fieldsHash: 'a'.repeat(64) }] },
+    ],
+    [
+      'empty card IDs',
+      { notes: [{ noteId: 11, profile: null, cardIds: [], fieldsHash: 'a'.repeat(64) }] },
+    ],
+    [
+      'a non-positive note ID',
+      { notes: [{ noteId: 0, profile: null, cardIds: [11], fieldsHash: 'a'.repeat(64) }] },
+    ],
+  ])('invalidates a checkpoint with %s', (_label, broken) => {
+    const checkpoint = {
+      endpoint: 'http://localhost:8765/',
+      oldDeck: 'Old',
+      newDeck: 'New',
+      ...broken,
+    };
+    expect(
+      normalizeSettings({
+        pendingTagMigrations: [
+          { fromPath: 'old/a.md', toPath: 'new/a.md', legacyCheckpoint: checkpoint },
+        ],
+      }).pendingTagMigrations
+    ).toEqual([{ fromPath: 'old/a.md', toPath: 'new/a.md', legacyCheckpoint: null }]);
   });
 
   it('defaults sync on save to off and round-trips the boolean', () => {

@@ -10,6 +10,8 @@ export interface AnkiCard {
 export interface AnkiNoteInfo {
   /** Numeric note ID, as Anki Connect returns it. */
   noteId: number;
+  /** Active Anki profile name, when returned by notesInfo. */
+  profile?: string;
   fields: {
     Front?: { value: string };
     Back?: { value: string };
@@ -41,10 +43,20 @@ export interface PendingTagMigration {
 
 /** Ownership and deck targets verified before the first legacy deck move. */
 export interface LegacyTagMigrationCheckpoint {
-  noteIds: readonly number[];
+  notes: readonly LegacyNoteIdentity[];
   endpoint: string;
   oldDeck: string;
   newDeck: string;
+}
+
+/** Evidence from the verified notesInfo snapshot, not a collection UUID. */
+export interface LegacyNoteIdentity {
+  noteId: number;
+  profile: string | null;
+  /** Anki assigns card IDs from creation timestamps; moving decks keeps them. */
+  cardIds: readonly number[];
+  /** Digest of exact field names and values, including the verified Front. */
+  fieldsHash: string;
 }
 
 export interface SourceTagMigrationProgress {

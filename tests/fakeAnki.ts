@@ -21,6 +21,8 @@ export interface FakeCard {
 }
 
 export interface FakeAnkiState {
+  /** Active profile name, when the AnkiConnect implementation reports it. */
+  profile?: string;
   notes: FakeNote[];
   cards: FakeCard[];
   media: string[];
@@ -136,6 +138,7 @@ export function installFakeAnki(
             .map((note) => ({
               // Real Anki Connect returns note IDs as numbers.
               noteId: note.noteId,
+              ...(state.profile === undefined ? {} : { profile: state.profile }),
               fields: note.fields ?? {
                 Front: { value: note.front },
                 Back: { value: note.back },

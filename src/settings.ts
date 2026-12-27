@@ -1,5 +1,6 @@
 import { DEFAULT_SETTINGS } from './sync/types';
 import type {
+  LegacyNoteIdentity,
   LegacyTagMigrationCheckpoint,
   PandaZapSettings,
   PendingTagMigration,
@@ -95,15 +96,34 @@ function normalizeBoolean(value: unknown, fallback: boolean): boolean {
   return typeof value === 'boolean' ? value : fallback;
 }
 
+function isPositiveId(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+function normalizeLegacyNote(value: unknown): LegacyNoteIdentity | null {
+  if (!isRecord(value)) return null;
+  const { noteId, profile, cardIds, fieldsHash } = value;
+  const ids = Array.isArray(cardIds) ? Array.from<unknown>(cardIds) : [];
+  if (
+    !isPositiveId(noteId) ||
+    !(profile === null || (typeof profile === 'string' && profile.trim())) ||
+    ids.length === 0 ||
+    !ids.every(isPositiveId) ||
+    new Set(ids).size !== ids.length ||
+    typeof fieldsHash !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(fieldsHash)
+  ) {
+    return null;
+  }
+  return { noteId, profile, cardIds: ids.sort((a, b) => a - b), fieldsHash };
+}
+
 function normalizeLegacyCheckpoint(value: unknown): LegacyTagMigrationCheckpoint | null {
   if (!isRecord(value)) return null;
-  const { noteIds, endpoint, oldDeck, newDeck } = value;
-  const ids = Array.isArray(noteIds) ? Array.from<unknown>(noteIds) : [];
+  const { notes, endpoint, oldDeck, newDeck } = value;
   if (
-    ids.length === 0 ||
-    !ids.every(
-      (id): id is number => typeof id === 'number' && Number.isSafeInteger(id) && id > 0
-    ) ||
+    !Array.isArray(notes) ||
+    notes.length === 0 ||
     typeof endpoint !== 'string' ||
     !isValidHttpUrl(endpoint) ||
     typeof oldDeck !== 'string' ||
@@ -114,7 +134,13 @@ function normalizeLegacyCheckpoint(value: unknown): LegacyTagMigrationCheckpoint
   ) {
     return null;
   }
-  return { noteIds: [...new Set(ids)], endpoint, oldDeck, newDeck };
+  const identities = new Map<number, LegacyNoteIdentity>();
+  for (const entry of notes) {
+    const note = normalizeLegacyNote(entry);
+    if (!note || identities.has(note.noteId)) return null;
+    identities.set(note.noteId, note);
+  }
+  return { notes: [...identities.values()], endpoint, oldDeck, newDeck };
 }
 
 /**

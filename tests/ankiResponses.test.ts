@@ -28,12 +28,21 @@ describe('AnkiConnect response parsers', () => {
       parseNotesInfo([
         {
           noteId: 7,
+          profile: 'Main',
           fields: { Front: { value: 'Q' } },
           tags: ['panda-zap'],
           cards: [3],
         },
       ])
-    ).toEqual([{ noteId: 7, fields: { Front: { value: 'Q' } }, tags: ['panda-zap'], cards: [3] }]);
+    ).toEqual([
+      {
+        noteId: 7,
+        profile: 'Main',
+        fields: { Front: { value: 'Q' } },
+        tags: ['panda-zap'],
+        cards: [3],
+      },
+    ]);
     expect(parseCardsInfo([{ cardId: 3, note: 7, deckName: 'Default' }])).toEqual([
       { cardId: 3, note: 7, deckName: 'Default' },
     ]);
@@ -82,6 +91,12 @@ describe('AnkiConnect response parsers', () => {
     );
     expect(() => parseNotesInfo([{ noteId: 7, fields: {}, cards: ['3'] }])).toThrow(
       'Anki returned invalid note information'
+    );
+    expect(() => parseNotesInfo([{ noteId: 7, profile: 1, fields: {} }])).toThrow(
+      'Anki returned invalid note profile'
+    );
+    expect(() => parseNotesInfo([{ noteId: 7, profile: '  ', fields: {} }])).toThrow(
+      'Anki returned invalid note profile'
     );
   });
 

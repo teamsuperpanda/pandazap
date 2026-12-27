@@ -1,4 +1,5 @@
 import { App, TFile } from 'obsidian';
+import { createHash } from 'crypto';
 import {
   AnkiCard,
   PandaZapSettings,
@@ -11,6 +12,8 @@ import {
   SyncCardResult,
   SyncResult,
   SyncRunOptions,
+  LegacyNoteIdentity,
+  LegacyTagMigrationCheckpoint,
   SourceTagMigrationProgress,
   SourceTagMigrationResult,
   describeConnection,
@@ -619,31 +622,7 @@ export class AnkiConnector {
       if (checkpoint.endpoint !== endpoint) {
         throw new Error('Anki connection changed during legacy note migration');
       }
-      const { noteIds, oldDeck, newDeck } = checkpoint;
-      const notes = await client.request(
-        'notesInfo',
-        { notes: noteIds },
-        { parse: parseNotesInfo }
-      );
-      const targets = this.legacyOwnershipCandidates(notes, noteIds, hashedOldTag, legacyOldTag);
-      const accountedFor = new Set(targets.map((note) => note.noteId));
-      for (const note of notes) {
-        if (
-          note.tags?.includes(PLUGIN_TAG) &&
-          note.tags.includes(toTag) &&
-          !note.tags.some((tag) => removeTags.includes(tag))
-        ) {
-          accountedFor.add(note.noteId);
-        }
-      }
-      const migrated = await this.applySourceTagMigration(client, targets, {
-        oldDeck,
-        newDeck,
-        moveDeck: true,
-        toTag,
-        removeTags,
-      });
-      return { migrated, unresolvedLegacy: noteIds.some((id) => !accountedFor.has(id)) };
+      return this.applyLegacyCheckpoint(client, checkpoint, toTag, hashedOldTag, legacyOldTag);
     }
 
     // A rename does not edit the note, so the renamed file's content is also the
@@ -718,15 +697,75 @@ export class AnkiConnector {
     if (migrationOptions.moveDeck && legacyTargets.length > 0) {
       if (!progress) throw new Error('Cannot move legacy cards without saving the migration');
       // Moving these cards may make the old-deck query stop finding them.
-      await progress.persistCheckpoint({
-        noteIds: legacyTargets.map((note) => note.noteId),
+      const checkpoint = {
+        notes: legacyTargets.map(legacyNoteIdentity),
         endpoint,
         oldDeck,
         newDeck,
-      });
+      };
+      await progress.persistCheckpoint(checkpoint);
+      const legacy = await this.applyLegacyCheckpoint(
+        client,
+        checkpoint,
+        toTag,
+        hashedOldTag,
+        legacyOldTag
+      );
+      return { migrated: migrated + legacy.migrated, unresolvedLegacy: legacy.unresolvedLegacy };
     }
     migrated += await this.applySourceTagMigration(client, legacyTargets, migrationOptions);
     return { migrated, unresolvedLegacy: false };
+  }
+
+  private async applyLegacyCheckpoint(
+    client: AnkiConnectClient,
+    checkpoint: LegacyTagMigrationCheckpoint,
+    toTag: string,
+    hashedOldTag: string,
+    legacyOldTag: string
+  ): Promise<SourceTagMigrationResult> {
+    const expected = new Map(checkpoint.notes.map((note) => [note.noteId, note]));
+    const noteIds = [...expected.keys()];
+    const freshNotes = await client.request(
+      'notesInfo',
+      { notes: noteIds },
+      { parse: parseNotesInfo }
+    );
+    const verified = freshNotes.filter((note) => {
+      const saved = expected.get(note.noteId);
+      if (!saved) return false;
+      const current = legacyNoteIdentity(note);
+      if (current.profile !== saved.profile && saved.profile !== null) {
+        throw new Error('Anki profile changed during legacy note migration');
+      }
+      return (
+        current.profile === saved.profile &&
+        current.fieldsHash === saved.fieldsHash &&
+        current.cardIds.length === saved.cardIds.length &&
+        current.cardIds.every((id, index) => id === saved.cardIds[index])
+      );
+    });
+    const removeTags = [hashedOldTag, legacyOldTag];
+    const targets = this.legacyOwnershipCandidates(verified, noteIds, hashedOldTag, legacyOldTag);
+    const accountedFor = new Set(targets.map((note) => note.noteId));
+    for (const note of verified) {
+      if (
+        note.tags?.includes(PLUGIN_TAG) &&
+        note.tags.includes(toTag) &&
+        !note.tags.some((tag) => removeTags.includes(tag))
+      ) {
+        accountedFor.add(note.noteId);
+      }
+    }
+    const migrated = await this.applySourceTagMigration(client, targets, {
+      oldDeck: checkpoint.oldDeck,
+      newDeck: checkpoint.newDeck,
+      moveDeck: true,
+      toTag,
+      removeTags,
+      revalidateOnRetry: true,
+    });
+    return { migrated, unresolvedLegacy: noteIds.some((id) => !accountedFor.has(id)) };
   }
 
   /**
@@ -798,10 +837,12 @@ export class AnkiConnector {
       moveDeck: boolean;
       toTag: string;
       removeTags: readonly string[];
+      revalidateOnRetry?: boolean;
     }
   ): Promise<number> {
     if (notes.length === 0) return 0;
     const cardsByNote = await this.fetchCardsByNote(client, notes);
+    const writeOptions = options.revalidateOnRetry ? { idempotent: false } : undefined;
 
     for (const note of notes) {
       const noteId = note.noteId;
@@ -817,10 +858,11 @@ export class AnkiConnector {
           .map((card) => card.cardId);
         if (cardsToMove.length > 0) {
           parseNullResult(
-            await client.request('changeDeck', {
-              cards: cardsToMove,
-              deck: options.newDeck,
-            }),
+            await client.request(
+              'changeDeck',
+              { cards: cardsToMove, deck: options.newDeck },
+              writeOptions
+            ),
             'deck change result'
           );
         }
@@ -829,10 +871,7 @@ export class AnkiConnector {
       const tags = (note.tags ?? []).filter((tag) => !options.removeTags.includes(tag));
       if (!tags.includes(options.toTag)) tags.push(options.toTag);
       parseNullResult(
-        await client.request('updateNoteTags', {
-          note: noteId,
-          tags,
-        }),
+        await client.request('updateNoteTags', { note: noteId, tags }, writeOptions),
         'tag update result'
       );
     }
@@ -1046,6 +1085,18 @@ export class AnkiConnector {
   ): Promise<unknown> {
     return this.clientForCurrentEndpoint().request(action, params);
   }
+}
+
+function legacyNoteIdentity(note: AnkiNoteInfo): LegacyNoteIdentity {
+  const fields = Object.keys(note.fields)
+    .sort()
+    .map((name) => [name, note.fields[name]?.value]);
+  return {
+    noteId: note.noteId,
+    profile: note.profile ?? null,
+    cardIds: [...(note.cards ?? [])].sort((a, b) => a - b),
+    fieldsHash: createHash('sha256').update(JSON.stringify(fields)).digest('hex'),
+  };
 }
 
 /** Settings that change which notes a cached deck lookup would return. */
