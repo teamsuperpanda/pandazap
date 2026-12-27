@@ -908,7 +908,11 @@ export class AnkiConnector {
   }
 
   /** The legacy normalization can collapse distinct paths without truncating. */
-  private isUniqueLegacyPath(notePath: string, currentPath = notePath): boolean {
+  private isUniqueLegacyPath(
+    notePath: string,
+    currentPath = notePath,
+    requireCurrentPath = true
+  ): boolean {
     const expectedTag = legacySourceTag(notePath).toLowerCase();
     if (this.settings.unresolvedLegacyTags.includes(expectedTag)) return false;
     if (
@@ -929,7 +933,7 @@ export class AnkiConnector {
         return false;
       }
     }
-    return currentPathExists;
+    return currentPathExists || !requireCurrentPath;
   }
 
   /**
@@ -998,7 +1002,7 @@ export class AnkiConnector {
       if (checkpoint.endpoint !== endpoint) {
         throw new Error('Anki connection changed during legacy note migration');
       }
-      return this.applyLegacyCheckpoint(client, checkpoint, toTag, hashedOldTag, legacyOldTag);
+      return this.applyLegacyCheckpoint(client, checkpoint, fromPath, toPath);
     }
 
     // A rename does not edit the note, so the renamed file's content is also the
@@ -1089,13 +1093,7 @@ export class AnkiConnector {
         newDeck,
       };
       await progress.persistCheckpoint(checkpoint);
-      const legacy = await this.applyLegacyCheckpoint(
-        client,
-        checkpoint,
-        toTag,
-        hashedOldTag,
-        legacyOldTag
-      );
+      const legacy = await this.applyLegacyCheckpoint(client, checkpoint, fromPath, toPath);
       return { migrated: migrated + legacy.migrated, unresolvedLegacy: legacy.unresolvedLegacy };
     }
     migrated += await this.applySourceTagMigration(client, legacyTargets, migrationOptions);
@@ -1105,10 +1103,11 @@ export class AnkiConnector {
   private async applyLegacyCheckpoint(
     client: AnkiConnectClient,
     checkpoint: LegacyTagMigrationCheckpoint,
-    toTag: string,
-    hashedOldTag: string,
-    legacyOldTag: string
+    fromPath: string,
+    toPath: string
   ): Promise<SourceTagMigrationResult> {
+    const toTag = sourceTag(toPath);
+    const [hashedOldTag, legacyOldTag] = sourceTags(fromPath);
     const expected = new Map(checkpoint.notes.map((note) => [note.noteId, note]));
     const noteIds = [...expected.keys()];
     const freshNotes = await client.request(
@@ -1132,7 +1131,11 @@ export class AnkiConnector {
     });
     const removeTags = [hashedOldTag, legacyOldTag];
     const oldTags = new Set(removeTags.map((tag) => tag.toLowerCase()));
-    const targets = this.legacyOwnershipCandidates(verified, noteIds, hashedOldTag, legacyOldTag);
+    // A saved checkpoint can resume an intermediate rename whose destination
+    // has already moved again, but a new legacy-tag collision still vetoes it.
+    const targets = this.isUniqueLegacyPath(fromPath, toPath, false)
+      ? this.legacyOwnershipCandidates(verified, noteIds, hashedOldTag, legacyOldTag)
+      : [];
     const accountedFor = new Set(targets.map((note) => note.noteId));
     for (const note of verified) {
       if (

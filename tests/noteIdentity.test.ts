@@ -621,7 +621,6 @@ describe('note rename migration', () => {
     plugin.settings.pendingTagMigrations = [migration];
     const legacyTag = legacySourceTag(migration.fromPath);
     addAnkiNote(anki, 11, ['panda-zap', legacyTag, 'keep-me'], 'folder::note');
-    addAnkiNote(anki, 12, ['panda-zap', legacyTag], 'other::renamed');
     anki.failActions.add('updateNoteTags');
 
     expect(await plugin.flushPendingTagMigrations()).toMatchObject([
@@ -642,6 +641,7 @@ describe('note rename migration', () => {
     );
 
     anki.failActions.clear();
+    addAnkiNote(anki, 12, ['panda-zap', legacyTag], 'other::renamed');
     anki.requests.length = 0;
     loadData.mockResolvedValue(JSON.parse(JSON.stringify(saved)));
     const reloaded = await loadPlugin(harness);
@@ -653,6 +653,30 @@ describe('note rename migration', () => {
     expect(anki.notes[0].tags).toEqual(['panda-zap', 'keep-me', sourceTag(migration.toPath)]);
     expect(anki.notes[1].tags).toEqual(['panda-zap', legacyTag]);
     expect(reloaded.settings.pendingTagMigrations).toEqual([]);
+  });
+
+  it('leaves checkpointed legacy cards alone when a colliding vault path appears', async () => {
+    const migration = { fromPath: 'folder/note.md', toPath: 'other/renamed.md' };
+    const content = 'Q: Q\nA: A';
+    const harness = createHarness({ [migration.toPath]: content });
+    const plugin = await loadPlugin(harness);
+    plugin.settings.pendingTagMigrations = [migration];
+    const legacyTag = legacySourceTag(migration.fromPath);
+    addAnkiNote(anki, 11, ['panda-zap', legacyTag], 'folder::note');
+    anki.failActions.add('updateNoteTags');
+    expect(await plugin.flushPendingTagMigrations()).toMatchObject([
+      { ...migration, legacyCheckpoint: { notes: [{ noteId: 11 }] } },
+    ]);
+
+    const collision = 'folder_note.md';
+    harness.files.set(collision, { content, file: newFile(collision) });
+    anki.failActions.clear();
+    anki.requests.length = 0;
+
+    expect(await plugin.flushPendingTagMigrations()).toEqual([]);
+    expect(anki.requests.map(({ action }) => action)).not.toContain('updateNoteTags');
+    expect(anki.notes[0].tags).toContain(legacyTag);
+    expect(plugin.settings.unresolvedLegacyTags).toContain(legacyTag.toLowerCase());
   });
 
   it('persists and resumes a verified legacy note whose cards are not reported', async () => {
