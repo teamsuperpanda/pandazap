@@ -2,6 +2,9 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+- Fixed: renaming a note with older Anki cards can now resume if the deck move succeeds but updating the source tag fails.
+
 ## [1.3.1] - 2026-12-20
 - Updated development dependencies to their latest compatible releases.
 - Security advisories for Vite and minimatch no longer affect the dependency tree.

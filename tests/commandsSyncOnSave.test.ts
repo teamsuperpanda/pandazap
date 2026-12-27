@@ -756,7 +756,12 @@ describe('sync on save', () => {
       await vi.advanceTimersByTimeAsync(SYNC_ON_SAVE_DEBOUNCE_MS);
       await vi.advanceTimersByTimeAsync(0);
 
-      expect(connector.migrateSourceTag).toHaveBeenCalledWith('old.md', 'note.md', 'Q: Q\nA: A');
+      expect(connector.migrateSourceTag).toHaveBeenCalledWith(
+        'old.md',
+        'note.md',
+        'Q: Q\nA: A',
+        expect.objectContaining({ checkpoint: undefined })
+      );
       expect(connector.hasNotesForSourceTag).not.toHaveBeenCalled();
       expect(connector.syncCards).not.toHaveBeenCalled();
       expect(notices).toHaveLength(0);

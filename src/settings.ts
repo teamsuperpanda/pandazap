@@ -1,5 +1,9 @@
 import { DEFAULT_SETTINGS } from './sync/types';
-import type { PandaZapSettings, PendingTagMigration } from './sync/types';
+import type {
+  LegacyTagMigrationCheckpoint,
+  PandaZapSettings,
+  PendingTagMigration,
+} from './sync/types';
 
 export const ANKI_CONNECT_PORT_MIN = 1;
 export const ANKI_CONNECT_PORT_MAX = 65535;
@@ -91,6 +95,28 @@ function normalizeBoolean(value: unknown, fallback: boolean): boolean {
   return typeof value === 'boolean' ? value : fallback;
 }
 
+function normalizeLegacyCheckpoint(value: unknown): LegacyTagMigrationCheckpoint | null {
+  if (!isRecord(value)) return null;
+  const { noteIds, endpoint, oldDeck, newDeck } = value;
+  const ids = Array.isArray(noteIds) ? Array.from<unknown>(noteIds) : [];
+  if (
+    ids.length === 0 ||
+    !ids.every(
+      (id): id is number => typeof id === 'number' && Number.isSafeInteger(id) && id > 0
+    ) ||
+    typeof endpoint !== 'string' ||
+    !isValidHttpUrl(endpoint) ||
+    typeof oldDeck !== 'string' ||
+    !oldDeck.trim() ||
+    typeof newDeck !== 'string' ||
+    !newDeck.trim() ||
+    oldDeck === newDeck
+  ) {
+    return null;
+  }
+  return { noteIds: [...new Set(ids)], endpoint, oldDeck, newDeck };
+}
+
 /**
  * Keeps only complete rename pairs. The queue is internal state, so a corrupt
  * entry (a string, a half-written object, a non-string path) is dropped rather
@@ -102,10 +128,14 @@ function normalizePendingTagMigrations(value: unknown): PendingTagMigration[] {
   const migrations: PendingTagMigration[] = [];
   for (const entry of value) {
     if (!isRecord(entry)) continue;
-    const { fromPath, toPath } = entry;
+    const { fromPath, toPath, legacyCheckpoint } = entry;
     if (typeof fromPath !== 'string' || typeof toPath !== 'string') continue;
     if (!fromPath.trim() || !toPath.trim() || fromPath === toPath) continue;
-    migrations.push({ fromPath, toPath });
+    migrations.push(
+      legacyCheckpoint === undefined
+        ? { fromPath, toPath }
+        : { fromPath, toPath, legacyCheckpoint: normalizeLegacyCheckpoint(legacyCheckpoint) }
+    );
   }
   return migrations;
 }

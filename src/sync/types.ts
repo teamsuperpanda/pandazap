@@ -35,6 +35,21 @@ export interface AnkiCardInfo {
 export interface PendingTagMigration {
   fromPath: string;
   toPath: string;
+  /** Absent on old queue entries; null means the saved checkpoint was invalid. */
+  legacyCheckpoint?: LegacyTagMigrationCheckpoint | null;
+}
+
+/** Ownership and deck targets verified before the first legacy deck move. */
+export interface LegacyTagMigrationCheckpoint {
+  noteIds: readonly number[];
+  endpoint: string;
+  oldDeck: string;
+  newDeck: string;
+}
+
+export interface SourceTagMigrationProgress {
+  checkpoint?: LegacyTagMigrationCheckpoint | null;
+  persistCheckpoint: (checkpoint: LegacyTagMigrationCheckpoint) => Promise<void>;
 }
 
 /** Outcome of moving the Anki notes of one renamed vault path. */
@@ -42,8 +57,8 @@ export interface SourceTagMigrationResult {
   /** Notes that were retagged, and moved when their deck changed. */
   migrated: number;
   /**
-   * Legacy-tagged notes matched the old tag but none could be proven to belong
-   * to the renamed note. They were left in Anki and may now be orphans.
+   * Some legacy-tagged notes could not be verified or recovered and may remain
+   * in Anki as orphans.
    */
   unresolvedLegacy: boolean;
 }

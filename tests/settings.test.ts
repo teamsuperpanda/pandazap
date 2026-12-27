@@ -82,6 +82,36 @@ describe('normalizeSettings', () => {
     }
   });
 
+  it('keeps verified legacy note IDs and distinguishes invalid checkpoints from old entries', () => {
+    const checkpoint = {
+      noteIds: [11, 22, 11],
+      endpoint: 'http://localhost:8765/',
+      oldDeck: 'Old',
+      newDeck: 'New',
+    };
+    expect(
+      normalizeSettings({
+        pendingTagMigrations: [
+          { fromPath: 'old/a.md', toPath: 'new/a.md' },
+          { fromPath: 'old/b.md', toPath: 'new/b.md', legacyCheckpoint: checkpoint },
+          {
+            fromPath: 'old/c.md',
+            toPath: 'new/c.md',
+            legacyCheckpoint: { ...checkpoint, noteIds: [11, '22'] },
+          },
+        ],
+      }).pendingTagMigrations
+    ).toEqual([
+      { fromPath: 'old/a.md', toPath: 'new/a.md' },
+      {
+        fromPath: 'old/b.md',
+        toPath: 'new/b.md',
+        legacyCheckpoint: { ...checkpoint, noteIds: [11, 22] },
+      },
+      { fromPath: 'old/c.md', toPath: 'new/c.md', legacyCheckpoint: null },
+    ]);
+  });
+
   it('defaults sync on save to off and round-trips the boolean', () => {
     expect(DEFAULT_SETTINGS.syncOnSave).toBe(false);
     expect(normalizeSettings({}).syncOnSave).toBe(false);
