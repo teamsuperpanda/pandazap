@@ -487,6 +487,7 @@ export default class PandaZapPlugin extends Plugin {
   }
 
   private handleNoteDeleted(notePath: string): void {
+    this.rememberDeletedLegacyTag(notePath);
     const timer = this.silentSyncTimers.get(notePath);
     if (timer !== undefined) {
       window.clearTimeout(timer);
@@ -504,6 +505,26 @@ export default class PandaZapPlugin extends Plugin {
       this.settings.syncOnSave ? 'Panda Zap: idle' : '',
       this.settings.syncOnSave ? 'Sync on save is active' : ''
     );
+  }
+
+  /**
+   * A deleted path no longer blocks its legacy tag as a vault sibling, but
+   * Anki still holds its legacy cards. If another Markdown path normalizes to
+   * the same legacy tag, remember it as unresolved so the survivor cannot claim
+   * those orphaned cards.
+   */
+  private rememberDeletedLegacyTag(notePath: string): void {
+    const tag = legacySourceTag(notePath).toLowerCase();
+    const collisions = this.app.vault
+      .getMarkdownFiles()
+      .some((file) => file.path !== notePath && legacySourceTag(file.path).toLowerCase() === tag);
+    if (!collisions || this.settings.unresolvedLegacyTags.includes(tag)) return;
+    this.settings.unresolvedLegacyTags = [...this.settings.unresolvedLegacyTags, tag];
+    const save = this.saveSettings();
+    this.ankiConnector.updateSettings(this.settings);
+    void save.catch((error: unknown) => {
+      console.warn('PandaZap: could not persist unresolved legacy tag', error);
+    });
   }
 
   /** Coalesces rapid writes to one note into a single silent sync. */

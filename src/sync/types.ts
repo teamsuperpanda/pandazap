@@ -246,7 +246,7 @@ export function formatSyncCardResult(result: SyncCardResult): string {
     case 'updated':
       return `Updated: ${card.question}${target}`;
     case 'skipped-existing':
-      return `Skipped (already exists): ${card.question}${target}`;
+      return `Skipped (already exists): ${card.question}${target}${reason ? ` (${reason})` : ''}`;
     case 'skipped-identical':
       return `Skipped (already up-to-date): ${card.question}${target}`;
     case 'conflict':

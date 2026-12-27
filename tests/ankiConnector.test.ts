@@ -219,10 +219,13 @@ describe('AnkiConnector', () => {
   });
 
   it('reports a failed deletion when deleteNotes does not return null', async () => {
+    const mineSourceTag = sourceTag('mine.md');
     requestUrl.mockImplementation(async (options: { body: string }) => {
       const action = parseRequest(options.body).action;
       if (action === 'version') return response(6);
       if (action === 'createDeck') return response(1);
+      if (action === 'findNotes') return response([11]);
+      if (action === 'notesInfo') return response([note(11, 'Old', 'A', [mineSourceTag])]);
       if (action === 'deleteNotes') return response(true);
       throw new Error(`Unexpected action: ${action}`);
     });
@@ -284,7 +287,7 @@ describe('AnkiConnector', () => {
     ).toBeLessThan(analysis.totalCards);
   });
 
-  it('does not update a matching front owned by another source', async () => {
+  it('does not add over or update a matching front owned by another source', async () => {
     const connector = new AnkiConnector(settings, app);
     const otherTag = sourceTag('other.md');
 
@@ -301,10 +304,47 @@ describe('AnkiConnector', () => {
     const result = await connector.syncCards([{ question: 'Q', answer: 'new' }], 'mine.md');
 
     expect(result.cards).toEqual([
-      { card: { question: 'Q', answer: 'new' }, status: 'added', deckName: 'mine' },
+      {
+        card: { question: 'Q', answer: 'new' },
+        status: 'skipped-existing',
+        deckName: 'mine',
+        reason: 'matches a note from another source',
+      },
     ]);
-    expect(formatSyncResult(result)).toEqual(['Added: Q -> mine']);
+    expect(formatSyncResult(result)).toEqual([
+      'Skipped (already exists): Q -> mine (matches a note from another source)',
+    ]);
+    expect(requestUrl.mock.calls.map(actionOf)).not.toContain('addNote');
     expect(requestUrl.mock.calls.map(actionOf)).not.toContain('updateNoteFields');
+  });
+
+  it('reports an explicit skip when Anki rejects an add as a duplicate', async () => {
+    const connector = new AnkiConnector(settings, app);
+
+    requestUrl.mockImplementation(async (options: { body: string }) => {
+      const body = JSON.parse(options.body) as { action: string };
+      if (body.action === 'version') return response(6);
+      if (body.action === 'createDeck') return response(1);
+      if (body.action === 'findNotes') return response([]);
+      if (body.action === 'addNote') {
+        return response(null, 'cannot create note because it is a duplicate');
+      }
+      throw new Error(`Unexpected action: ${body.action}`);
+    });
+
+    const result = await connector.syncCards([{ question: 'Q', answer: 'new' }], 'mine.md');
+
+    expect(result.cards).toEqual([
+      {
+        card: { question: 'Q', answer: 'new' },
+        status: 'skipped-existing',
+        deckName: 'mine',
+        reason: 'Anki already has a note with this Front',
+      },
+    ]);
+    expect(formatSyncResult(result)).toEqual([
+      'Skipped (already exists): Q -> mine (Anki already has a note with this Front)',
+    ]);
   });
 
   it('uses one selected cache entry for its ID, fields, and tags', async () => {
@@ -557,10 +597,15 @@ describe('AnkiConnector', () => {
       await expect(connector.hasNotesForSourceTag(path, content)).resolves.toBe(false);
       const analysis = await connector.analyzeSyncOperation(cards, path, content);
       expect(analysis.cardsToUpdate).toEqual([]);
-      expect(analysis.cardsToAdd).toHaveLength(1);
-      await connector.syncCards(cards, path, content);
+      expect(analysis.cardsToAdd).toEqual([]);
+      const result = await connector.syncCards(cards, path, content);
 
+      expect(result.cards[0]).toMatchObject({
+        status: 'skipped-existing',
+        reason: 'matches a note from another source',
+      });
       expect(anki.notes[0]).toEqual(taggedNote(11, 'Same question', [legacy, siblingTag]));
+      expect(anki.requests.map(({ action }) => action)).not.toContain('addNote');
       expect(anki.requests.map(({ action }) => action)).not.toContain('updateNoteTags');
       expect(anki.requests.map(({ action }) => action)).not.toContain('updateNoteFields');
     });
@@ -606,7 +651,7 @@ describe('AnkiConnector', () => {
     );
   });
 
-  it('adds a note for a second source that shares a question in the default deck', async () => {
+  it('does not add over a foreign note that shares a question in the default deck', async () => {
     const connector = new AnkiConnector(deckSettings, app);
     const otherTag = sourceTag('other.md');
 
@@ -622,9 +667,14 @@ describe('AnkiConnector', () => {
     const result = await connector.syncCards([{ question: 'Q', answer: 'second' }], 'mine.md');
 
     expect(result.cards).toEqual([
-      { card: { question: 'Q', answer: 'second' }, status: 'added', deckName: 'Default' },
+      {
+        card: { question: 'Q', answer: 'second' },
+        status: 'skipped-existing',
+        deckName: 'Default',
+        reason: 'matches a note from another source',
+      },
     ]);
-    expect(requests('addNote')).toHaveLength(1);
+    expect(requests('addNote')).toHaveLength(0);
     expect(requestUrl.mock.calls.map(actionOf)).not.toContain('updateNoteFields');
   });
 
@@ -714,22 +764,37 @@ describe('AnkiConnector', () => {
     expect(requestUrl.mock.calls.map(actionOf)).toEqual(['version']);
   });
 
-  it('deletes exactly the immutable IDs supplied from confirmation', async () => {
+  it('deletes only the immutable confirmed IDs that still pass fresh ownership checks', async () => {
     const connector = new AnkiConnector(settings, app);
     const mineSourceTag = sourceTag('mine.md');
-    const confirmedIds = Object.freeze([11]);
+    const otherTag = sourceTag('other.md');
+    const confirmedIds = Object.freeze([11, 12, 13]);
+    const notes = [
+      note(11, 'Retagged', 'A', [otherTag]),
+      note(12, 'Stale', 'A', [mineSourceTag]),
+      note(13, 'Q', 'A', [mineSourceTag]),
+    ];
 
     requestUrl.mockImplementation(async (options: { body: string }) => {
       const body = JSON.parse(options.body) as {
         action: string;
-        params?: { query?: string; notes?: string[] };
+        params?: { query?: string; notes?: number[] };
       };
       if (body.action === 'version') return response(6);
       if (body.action === 'createDeck') return response(1);
-      if (body.action === 'findNotes') return response([22]);
-      if (body.action === 'notesInfo') return response([note(22, 'Q', 'A', [mineSourceTag])]);
+      if (body.action === 'findNotes') {
+        const query = body.params?.query ?? '';
+        const deletionLookup =
+          query.includes(`tag:${mineSourceTag}`) || query.includes('tag:source:');
+        return response(deletionLookup ? [11, 12, 13] : []);
+      }
+      if (body.action === 'notesInfo') {
+        const asked = body.params?.notes ?? [];
+        return response(notes.filter((entry) => asked.includes(entry.noteId)));
+      }
+      if (body.action === 'addNote') return response(99);
       if (body.action === 'deleteNotes') {
-        expect(body.params?.notes).toEqual([11]);
+        expect(body.params?.notes).toEqual([12]);
         return response(null);
       }
       throw new Error(`Unexpected action: ${body.action}`);
@@ -745,15 +810,18 @@ describe('AnkiConnector', () => {
 
     expect(result.deletion).toEqual({ deletedCount: 1, failed: false });
     expect(formatSyncResult(result)).toContain('Deleted 1 notes from Anki');
-    expect(confirmedIds).toEqual([11]);
-    expect(requestUrl.mock.calls.filter((call) => actionOf(call) === 'findNotes')).toHaveLength(1);
+    expect(confirmedIds).toEqual([11, 12, 13]);
+    expect(requests('deleteNotes').map((request) => request.params?.notes)).toEqual([[12]]);
   });
 
   it('reports a failed deletion instead of a silent success', async () => {
+    const mineSourceTag = sourceTag('mine.md');
     requestUrl.mockImplementation(async (options: { body: string }) => {
       const action = parseRequest(options.body).action;
       if (action === 'version') return response(6);
       if (action === 'createDeck') return response(1);
+      if (action === 'findNotes') return response([11]);
+      if (action === 'notesInfo') return response([note(11, 'Old', 'A', [mineSourceTag])]);
       if (action === 'deleteNotes') return response(null, 'delete failed');
       throw new Error(`Unexpected action: ${action}`);
     });

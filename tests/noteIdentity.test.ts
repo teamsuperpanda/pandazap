@@ -92,6 +92,7 @@ interface Harness {
   app: Record<string, unknown>;
   files: Map<string, { content: string; file: unknown }>;
   renameHandlers: RenameHandler[];
+  deleteHandlers: Array<(file: unknown) => unknown>;
   /** Set to make the next vault reads fail, like a locked or vanished file. */
   state: { readError: Error | null };
 }
@@ -102,11 +103,13 @@ function createHarness(notes: Record<string, string> = {}): Harness {
     files.set(path, { content, file: newFile(path) });
   }
   const renameHandlers: RenameHandler[] = [];
+  const deleteHandlers: Array<(file: unknown) => unknown> = [];
   const state: { readError: Error | null } = { readError: null };
   const app = {
     vault: {
       on(event: string, handler: RenameHandler) {
         if (event === 'rename') renameHandlers.push(handler);
+        if (event === 'delete') deleteHandlers.push((file) => handler(file, ''));
         return {};
       },
       getAbstractFileByPath(path: string) {
@@ -128,7 +131,7 @@ function createHarness(notes: Record<string, string> = {}): Harness {
     },
     metadataCache: {},
   };
-  return { app, files, renameHandlers, state };
+  return { app, files, renameHandlers, deleteHandlers, state };
 }
 
 async function loadPlugin(harness: Harness): Promise<PandaZapPlugin> {
@@ -617,6 +620,85 @@ describe('note rename migration', () => {
       plugin.syncCardsToAnki(false, createSyncContext([], 'a/new.md', ''))
     ).rejects.toThrow('renamed note "a/new.md"');
     expect(syncCards).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps legacy cards ambiguous after one of two colliding notes is deleted', async () => {
+    const path = 'a b.md';
+    const sibling = 'a_b.md';
+    const content = 'Deck:: Shared\nQ: Same question\nA: Updated';
+    const harness = createHarness({ [path]: content, [sibling]: content });
+    const plugin = await loadPlugin(harness);
+    const legacy = legacySourceTag(path);
+    expect(legacySourceTag(sibling)).toBe(legacy);
+    addAnkiNote(anki, 11, ['panda-zap', legacy], 'Shared', 'Same question');
+
+    const deletedFile = harness.files.get(path)?.file;
+    harness.files.delete(path);
+    for (const handler of harness.deleteHandlers) handler(deletedFile);
+
+    await vi.waitFor(() =>
+      expect(plugin.settings.unresolvedLegacyTags).toEqual([legacy.toLowerCase()])
+    );
+    expect(saveData).toHaveBeenLastCalledWith(
+      expect.objectContaining({ unresolvedLegacyTags: [legacy.toLowerCase()] })
+    );
+
+    const analysis = await plugin.analyzeSyncOperation(
+      createSyncContext([{ question: 'Same question', answer: 'Updated' }], sibling, content)
+    );
+    expect(analysis.cardsToUpdate).toEqual([]);
+    expect(analysis.cardsToDelete).toEqual([]);
+    const result = await connectorOf(plugin).syncCards(
+      [{ question: 'Same question', answer: 'Updated' }],
+      sibling,
+      content
+    );
+    expect(result.cards[0]).toMatchObject({
+      status: 'skipped-existing',
+      reason: 'uncertain source ownership',
+    });
+    expect(anki.notes[0].tags).toEqual(['panda-zap', legacy]);
+    expect(anki.requests.map((request) => request.action)).not.toContain('updateNoteFields');
+    expect(anki.requests.map((request) => request.action)).not.toContain('deleteNotes');
+  });
+
+  it('migrates legacy cards from an old shared deck after the override changed before rename', async () => {
+    const fromPath = 'a b.md';
+    const toPath = 'renamed.md';
+    const oldContent = 'Deck:: Shared\n\nQ: Q\nA: A';
+    const newContent = 'Q: Q\nA: A';
+    const harness = createHarness({ [fromPath]: oldContent });
+    const plugin = await loadPlugin(harness);
+    const legacy = legacySourceTag(fromPath);
+    addAnkiNote(anki, 11, ['panda-zap', legacy], 'Shared', 'Q');
+
+    await renameTo(harness, plugin, fromPath, toPath, newContent);
+
+    expect(anki.notes[0].tags).not.toContain(legacy);
+    expect(anki.notes[0].tags).toContain(sourceTag(toPath));
+    expect(notices).toEqual([]);
+    expect(plugin.settings.pendingTagMigrations).toEqual([]);
+    expect(plugin.settings.unresolvedLegacyTags).toEqual([]);
+  });
+
+  it('does not claim legacy cards when a broad search finds an unproven candidate', async () => {
+    const fromPath = 'a b.md';
+    const toPath = 'renamed.md';
+    const content = 'Q: Q\nA: A';
+    const harness = createHarness({ [fromPath]: content });
+    const plugin = await loadPlugin(harness);
+    const legacy = legacySourceTag(fromPath);
+    addAnkiNote(anki, 11, ['panda-zap', legacy], 'Shared', 'Other question');
+    addAnkiNote(anki, 12, ['panda-zap', legacy], 'Old', 'Q');
+
+    await renameTo(harness, plugin, fromPath, toPath, content);
+
+    expect(anki.notes[0].tags).toEqual(['panda-zap', legacy]);
+    expect(anki.notes[1].tags).toEqual(['panda-zap', legacy]);
+    expect(notices).toContain(
+      'Older Anki cards of renamed note "renamed.md" could not be identified and may remain in Anki as orphans.'
+    );
+    expect(plugin.settings.unresolvedLegacyTags).toEqual([legacy.toLowerCase()]);
   });
 
   it('keeps a chained rename while the rename it depends on is pending', async () => {

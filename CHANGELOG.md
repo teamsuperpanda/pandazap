@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 - Fixed: syncing notes with colliding legacy source tags no longer updates or offers to delete another note's Anki cards. Cards whose ownership cannot be established are left alone with a warning.
+- Fixed: deleting one of two notes with colliding legacy source tags keeps their legacy cards unresolved, so the surviving note cannot claim them.
+- Fixed: syncing a card whose Front matches another note's card now reports it as skipped with a reason instead of relying on Anki's duplicate rejection.
+- Fixed: confirmed deletions are rechecked against note ownership before deleting, so a note retagged while the dialog was open is left alone.
+- Fixed: renaming a note whose deck override changed still finds legacy cards in the previous shared deck when their ownership can be proven.
 
 ## [1.3.1] - 2026-12-20
 - Updated development dependencies to their latest compatible releases.

@@ -179,6 +179,9 @@ export class AnkiConnector {
         ambiguousLegacy = true;
         continue;
       }
+      // Another note already holds this Front. Real Anki rejects a second note
+      // with the same Front, so never offer to add one or touch the foreign note.
+      if (existingEntry === 'foreign') continue;
 
       if (existingEntry) {
         try {
@@ -237,63 +240,96 @@ export class AnkiConnector {
     // Deletion is scoped by the plugin tag and the note's source tag, so it
     // applies to the shared default deck as well as to note-based decks.
     if (notePath) {
-      const expectedTags = sourceTags(notePath);
-      const allowLegacy =
-        cards.length > 0 &&
-        canUseLegacySourceTag(this.sourceTagContext(notePath, deckName, noteContent));
-      const extractedQuestions = new Set(cards.map((c) => normalizeField(c.question || '')));
-
-      const findNotes = async (query: string): Promise<number[]> => {
-        return parseNoteIds(await this.ankiConnectRequest('findNotes', { query }));
-      };
-
-      const tagsInPlay = allowLegacy ? expectedTags : [expectedTags[0]];
-      const noteIds = new Set<number>();
-      for (const tag of tagsInPlay) {
-        // An emptied note may have lost its `Deck::` line or had the default deck
-        // changed, so a deck filter would hide the notes it still owns. Its exact
-        // source tag is unique per note and safe to match across decks; the
-        // legacy tag can be shared, so it stays out of this path.
-        const query =
-          cards.length === 0
-            ? `tag:${PLUGIN_TAG} tag:${tag}`
-            : `deck:"${deckName}" tag:${PLUGIN_TAG} tag:${tag}`;
-        for (const noteId of await findNotes(query)) noteIds.add(noteId);
-      }
-
-      if (noteIds.size > 0) {
-        const notesInfo = parseNotesInfo(
-          await this.ankiConnectRequest('notesInfo', { notes: [...noteIds] })
-        );
-
-        for (const ni of notesInfo) {
-          try {
-            const ownership = sourceTagOwnership(ni.tags, expectedTags);
-            if (!ownership || (ownership === 'legacy' && !allowLegacy)) continue;
-            if (ownership === 'legacy' && !isUniqueLegacyPath(notePath)) {
-              ambiguousLegacy = true;
-              continue;
-            }
-            const front = ni.fields?.Front?.value?.trim() ?? '';
-            const back = ni.fields?.Back?.value?.trim() ?? '';
-            if (front && !extractedQuestions.has(normalizeField(front))) {
-              const delCard = { question: front, answer: back };
-              analysis.cardsToDelete.push({
-                card: delCard,
-                deckName,
-                existingCardId: ni.noteId,
-                externallyEdited: this.isExternallyEdited(ni, front, back),
-              });
-            }
-          } catch (e: unknown) {
-            console.warn('PandaZap: error processing note for deletion', e);
-          }
-        }
+      const deletion = await this.collectOwnedDeletionTargets(
+        cards,
+        notePath,
+        deckName,
+        noteContent,
+        isUniqueLegacyPath
+      );
+      if (deletion.ambiguousLegacy) ambiguousLegacy = true;
+      for (const target of deletion.targets) {
+        const front = target.front;
+        const back = target.back;
+        const delCard = { question: front, answer: back };
+        analysis.cardsToDelete.push({
+          card: delCard,
+          deckName,
+          existingCardId: target.note.noteId,
+          externallyEdited: this.isExternallyEdited(target.note, front, back),
+        });
       }
       if (ambiguousLegacy) this.reportAmbiguousLegacy?.(notePath);
     }
 
     return analysis;
+  }
+
+  /**
+   * Anki notes that are stale for this source note, after checking their
+   * ownership again against the live collection. Used both by the preview and
+   * by a confirmed deletion, so a note retagged between them is never deleted.
+   */
+  private async collectOwnedDeletionTargets(
+    cards: readonly AnkiCard[],
+    notePath: string,
+    deckName: string,
+    noteContent?: string,
+    isUniqueLegacyPath = (path: string) => this.isUniqueLegacyPath(path)
+  ): Promise<{
+    targets: Array<{ note: AnkiNoteInfo; front: string; back: string }>;
+    ambiguousLegacy: boolean;
+  }> {
+    const expectedTags = sourceTags(notePath);
+    const allowLegacy =
+      cards.length > 0 &&
+      canUseLegacySourceTag(this.sourceTagContext(notePath, deckName, noteContent));
+    const extractedQuestions = new Set(cards.map((c) => normalizeField(c.question || '')));
+    const targets: Array<{ note: AnkiNoteInfo; front: string; back: string }> = [];
+    let ambiguousLegacy = false;
+
+    const findNotes = async (query: string): Promise<number[]> => {
+      return parseNoteIds(await this.ankiConnectRequest('findNotes', { query }));
+    };
+
+    const tagsInPlay = allowLegacy ? expectedTags : [expectedTags[0]];
+    const noteIds = new Set<number>();
+    for (const tag of tagsInPlay) {
+      // An emptied note may have lost its `Deck::` line or had the default deck
+      // changed, so a deck filter would hide the notes it still owns. Its exact
+      // source tag is unique per note and safe to match across decks; the
+      // legacy tag can be shared, so it stays out of this path.
+      const query =
+        cards.length === 0
+          ? `tag:${PLUGIN_TAG} tag:${tag}`
+          : `deck:"${deckName}" tag:${PLUGIN_TAG} tag:${tag}`;
+      for (const noteId of await findNotes(query)) noteIds.add(noteId);
+    }
+
+    if (noteIds.size > 0) {
+      const notesInfo = parseNotesInfo(
+        await this.ankiConnectRequest('notesInfo', { notes: [...noteIds] })
+      );
+
+      for (const ni of notesInfo) {
+        try {
+          const ownership = sourceTagOwnership(ni.tags, expectedTags);
+          if (!ownership || (ownership === 'legacy' && !allowLegacy)) continue;
+          if (ownership === 'legacy' && !isUniqueLegacyPath(notePath)) {
+            ambiguousLegacy = true;
+            continue;
+          }
+          const front = ni.fields?.Front?.value?.trim() ?? '';
+          const back = ni.fields?.Back?.value?.trim() ?? '';
+          if (front && !extractedQuestions.has(normalizeField(front))) {
+            targets.push({ note: ni, front, back });
+          }
+        } catch (e: unknown) {
+          console.warn('PandaZap: error processing note for deletion', e);
+        }
+      }
+    }
+    return { targets, ambiguousLegacy };
   }
 
   async syncCards(
@@ -390,6 +426,13 @@ export class AnkiConnector {
             deckName,
             reason: 'uncertain source ownership',
           });
+        } else if (updateStatus.status === 'foreign-match') {
+          results.push({
+            card,
+            status: 'skipped-existing',
+            deckName,
+            reason: 'matches a note from another source',
+          });
         } else {
           try {
             parseNoteId(
@@ -415,7 +458,12 @@ export class AnkiConnector {
           } catch (err: unknown) {
             const msg = err instanceof Error ? err.message.toLowerCase() : '';
             if (msg.includes('duplicate') || msg.includes('cannot create note')) {
-              results.push({ card, status: 'skipped-existing', deckName });
+              results.push({
+                card,
+                status: 'skipped-existing',
+                deckName,
+                reason: 'Anki already has a note with this Front',
+              });
             } else {
               throw err;
             }
@@ -436,13 +484,32 @@ export class AnkiConnector {
     // by an earlier note in a batch keep their result.
     if (deleteConfirmed && notePath && !isCancelled()) {
       try {
-        const toDelete = confirmedDeletionIds
-          ? [...new Set(confirmedDeletionIds)]
-          : (
-              await this.analyzeSyncOperation(cards, notePath, noteContent, skipConnectionTest)
-            ).cardsToDelete
-              .map((d) => d.existingCardId)
-              .filter((id): id is number => id !== undefined);
+        let toDelete: number[] = [];
+        if (confirmedDeletionIds) {
+          const confirmed = [...new Set(confirmedDeletionIds)];
+          if (confirmed.length > 0) {
+            // Ownership can change while the dialog is open, so only delete
+            // confirmed IDs that are still fresh, owned deletion candidates.
+            const fresh = await this.collectOwnedDeletionTargets(
+              cards,
+              notePath,
+              deckName,
+              noteContent
+            );
+            if (fresh.ambiguousLegacy) ambiguousLegacy = true;
+            const owned = new Set(fresh.targets.map(({ note }) => note.noteId));
+            toDelete = confirmed.filter((id) => owned.has(id));
+          }
+        } else {
+          const fresh = await this.collectOwnedDeletionTargets(
+            cards,
+            notePath,
+            deckName,
+            noteContent
+          );
+          if (fresh.ambiguousLegacy) ambiguousLegacy = true;
+          toDelete = fresh.targets.map(({ note }) => note.noteId);
+        }
         if (toDelete.length > 0) {
           parseNullResult(
             await this.ankiConnectRequest('deleteNotes', { notes: toDelete }),
@@ -467,7 +534,9 @@ export class AnkiConnector {
     notePath?: string,
     noteContent?: string,
     skipConflicts = false
-  ): Promise<{ status: 'updated' | 'identical' | 'conflict' | 'source-conflict' | 'missing' }> {
+  ): Promise<{
+    status: 'updated' | 'identical' | 'conflict' | 'source-conflict' | 'foreign-match' | 'missing';
+  }> {
     await this.prefetchNotesForDeck(deckName);
     const frontKey = normalizeField(card.question);
     let cached = this.selectCacheEntry(
@@ -477,6 +546,7 @@ export class AnkiConnector {
       noteContent
     );
     if (cached === 'ambiguous') return { status: 'source-conflict' };
+    if (cached === 'foreign') return { status: 'foreign-match' };
     if (
       cached &&
       notePath &&
@@ -486,7 +556,9 @@ export class AnkiConnector {
       // candidate changes which note, if any, we can safely update.
       const live = await this.loadDeckNotes(deckName);
       cached = this.selectCacheEntry(live.get(frontKey), deckName, notePath, noteContent);
-      if (!cached || cached === 'ambiguous') return { status: 'source-conflict' };
+      if (cached === 'ambiguous') return { status: 'source-conflict' };
+      if (cached === 'foreign') return { status: 'foreign-match' };
+      if (!cached) return { status: 'source-conflict' };
     }
 
     const targetBack = backContentOverride !== undefined ? backContentOverride : card.answer;
@@ -593,7 +665,7 @@ export class AnkiConnector {
     notePath?: string,
     noteContent?: string,
     isUniqueLegacyPath = (path: string) => this.isUniqueLegacyPath(path)
-  ): NoteCacheEntry | 'ambiguous' | undefined {
+  ): NoteCacheEntry | 'ambiguous' | 'foreign' | undefined {
     if (!entries?.length) return undefined;
 
     // Without a source note there is no ownership to match, so never claim a
@@ -603,10 +675,17 @@ export class AnkiConnector {
     const tags = sourceTags(notePath);
     const exact = entries.find((entry) => sourceTagOwnership(entry.raw.tags, tags) === 'exact');
     if (exact) return exact;
-    if (!canUseLegacySourceTag(this.sourceTagContext(notePath, deckName, noteContent))) return;
     const legacy = entries.filter((entry) => sourceTagOwnership(entry.raw.tags, tags) === 'legacy');
-    if (legacy.length === 0) return;
-    return legacy.length === 1 && isUniqueLegacyPath(notePath) ? legacy[0] : 'ambiguous';
+    if (legacy.length > 0) {
+      if (!canUseLegacySourceTag(this.sourceTagContext(notePath, deckName, noteContent))) {
+        return 'ambiguous';
+      }
+      return legacy.length === 1 && isUniqueLegacyPath(notePath) ? legacy[0] : 'ambiguous';
+    }
+    // A note with this Front exists but belongs to someone else (or has no
+    // source tag at all). Adding another would be rejected as a duplicate in
+    // Anki, so fail closed instead of claiming it.
+    return 'foreign';
   }
 
   /** The legacy normalization can collapse distinct paths without truncating. */
@@ -697,10 +776,11 @@ export class AnkiConnector {
     const searchLegacy = this.eligibleTags(fromPath, oldDeck, toContent).includes(legacyOldTag);
 
     const ownedIds = new Set(await this.findPluginNotes(`tag:${PLUGIN_TAG} tag:${hashedOldTag}`));
-    // The legacy tag can name several deep siblings, so only the deck the old
-    // path targets can hold this note's own cards.
+    // The deck override can change before a rename, leaving old legacy cards in
+    // a shared deck the current content no longer names. Search every deck and
+    // rely on the ownership proof below instead of a deck filter.
     const legacyIds = searchLegacy
-      ? await this.findPluginNotes(`deck:"${oldDeck}" tag:${PLUGIN_TAG} tag:${legacyOldTag}`)
+      ? await this.findPluginNotes(`tag:${PLUGIN_TAG} tag:${legacyOldTag}`)
       : [];
 
     const allIds = [...new Set([...ownedIds, ...legacyIds])];
@@ -763,8 +843,8 @@ export class AnkiConnector {
   }
 
   /**
-   * Notes the legacy tag could refer to: carrying the legacy tag, found in the
-   * old path's deck, and not already claimed by another path's hashed tag.
+   * Notes the legacy tag could refer to: carrying the legacy tag and not
+   * already claimed by another path's hashed tag.
    */
   private legacyOwnershipCandidates(
     notes: readonly AnkiNoteInfo[],
