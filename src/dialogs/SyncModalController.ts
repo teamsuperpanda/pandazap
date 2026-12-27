@@ -1,6 +1,7 @@
 import {
   AnkiConnectionState,
   BatchSyncContext,
+  DeletionCandidate,
   SyncAbortToken,
   SyncAnalysis,
   SyncContext,
@@ -13,7 +14,7 @@ import { SYNC_PROGRESS_RENDER_INTERVAL_MS } from '../constants';
 /** Every state the sync dialog can be in. The view renders from this. */
 export type SyncPhase = 'connecting' | 'analyzing' | 'ready' | 'syncing' | 'done' | 'failed';
 
-/** Deletion counts and IDs for one analysis, the single aggregation path. */
+/** Deletion counts and snapshots captured before opening the confirmation. */
 export interface DeletionPlan {
   /** Number of cards to remove, including those changed in Anki. */
   count: number;
@@ -21,10 +22,8 @@ export interface DeletionPlan {
   noteCount: number;
   /** Deletion candidates whose Anki note changed outside the plugin. */
   editedCount: number;
-  /** Confirmed Anki note IDs, for single-note sync. */
-  ids: readonly number[];
-  /** Confirmed Anki note IDs grouped by source note, for batch sync. */
-  idsByNote: ReadonlyMap<string, readonly number[]>;
+  candidates: readonly DeletionCandidate[];
+  byNote: ReadonlyMap<string, readonly DeletionCandidate[]>;
 }
 
 /** What the deletion confirmation needs to know, independent of any modal. */
@@ -37,13 +36,13 @@ export interface DeletionPrompt {
 
 export interface SingleSyncRequest {
   deleteConfirmed: boolean;
-  confirmedDeletionIds?: readonly number[];
+  confirmedDeletions?: readonly DeletionCandidate[];
   runOptions: SyncRunOptions;
 }
 
 export interface BatchSyncRequest {
   deleteConfirmed: boolean;
-  confirmedDeletionIdsByNote?: ReadonlyMap<string, readonly number[]>;
+  confirmedDeletionsByNote?: ReadonlyMap<string, readonly DeletionCandidate[]>;
   runOptions: SyncRunOptions;
 }
 
@@ -66,7 +65,7 @@ export type SyncRunOutcome =
   | { status: 'nothing-to-sync' }
   /** The user dismissed the deletion prompt; the sync never started. */
   | { status: 'deletion-cancelled' }
-  | { status: 'unavailable'; reason: 'connection' | 'analysis' }
+  | { status: 'unavailable'; reason: 'connection' | 'analysis' | 'stale-deletions' }
   | { status: 'failed'; message: string }
   /** A run was already in flight, so the request was ignored. */
   | { status: 'busy' }
@@ -157,6 +156,7 @@ export class SyncModalController {
       this.isConnected &&
       this.analysis !== null &&
       this.analysisError === null &&
+      !this.result?.deletion?.staleCount &&
       !this.requestPending
     );
   }
@@ -166,6 +166,7 @@ export class SyncModalController {
     return (
       this.isConnected &&
       this.analysisError === null &&
+      !this.result?.deletion?.staleCount &&
       !this.isRunning &&
       !this.requestPending &&
       phaseAllowsAction
@@ -221,6 +222,9 @@ export class SyncModalController {
     if (this.isRunning || this.requestPending) return { status: 'busy' };
     if (!this.isConnected) return { status: 'unavailable', reason: 'connection' };
     if (this.analysisError) return { status: 'unavailable', reason: 'analysis' };
+    if (this.result?.deletion?.staleCount) {
+      return { status: 'unavailable', reason: 'stale-deletions' };
+    }
 
     // Hold the request from before the deletion prompt: a second click must not
     // open a second confirmation while the first is still unresolved.
@@ -284,12 +288,12 @@ export class SyncModalController {
       result = this.isBatchMode
         ? await this.operations.syncBatch({
             deleteConfirmed,
-            confirmedDeletionIdsByNote: deleteConfirmed ? deletions.idsByNote : undefined,
+            confirmedDeletionsByNote: deleteConfirmed ? deletions.byNote : undefined,
             runOptions,
           })
         : await this.operations.syncSingle({
             deleteConfirmed,
-            confirmedDeletionIds: deleteConfirmed ? deletions.ids : undefined,
+            confirmedDeletions: deleteConfirmed ? deletions.candidates : undefined,
             runOptions,
           });
     } catch (error: unknown) {
@@ -340,28 +344,22 @@ export class SyncModalController {
 
   /**
    * Aggregates deletion candidates once for both modes: counts for the prompt,
-   * IDs for the single-note sync and IDs grouped by note for the batch sync.
+   * snapshots for single-note sync and snapshots grouped by note for batch.
    */
   private collectDeletions(analysis: SyncAnalysis | null): DeletionPlan {
-    const cards = analysis?.cardsToDelete ?? [];
-    const ids: number[] = [];
-    const notePaths = new Set<string>();
-    const byNote = new Map<string, number[]>();
+    const cards = Object.freeze([...(analysis?.cardsToDelete ?? [])]);
+    const byNote = new Map<string, DeletionCandidate[]>();
     for (const card of cards) {
-      if (card.existingCardId !== undefined) ids.push(card.existingCardId);
-      if (!card.notePath) continue;
-      notePaths.add(card.notePath);
-      if (card.existingCardId === undefined) continue;
       const list = byNote.get(card.notePath) ?? [];
-      list.push(card.existingCardId);
+      list.push(card);
       byNote.set(card.notePath, list);
     }
     return {
       count: cards.length,
-      noteCount: notePaths.size,
+      noteCount: byNote.size,
       editedCount: cards.filter((card) => card.externallyEdited).length,
-      ids: Object.freeze(ids),
-      idsByNote: new Map(
+      candidates: cards,
+      byNote: new Map(
         [...byNote.entries()].map(([path, list]) => [path, Object.freeze(list)] as const)
       ),
     };
@@ -382,6 +380,7 @@ export class SyncModalController {
   private async analyze(): Promise<void> {
     this.phase = 'analyzing';
     this.analysis = null;
+    this.result = null;
     // A stale run error must not survive a fresh analysis or it would be
     // reported as the new result.
     this.lastError = null;

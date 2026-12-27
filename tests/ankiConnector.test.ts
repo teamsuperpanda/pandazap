@@ -1,16 +1,19 @@
+import { createHash } from 'crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { requestUrl } = vi.hoisted(() => ({ requestUrl: vi.fn() }));
+const { requestUrl, TFileMock } = vi.hoisted(() => ({ requestUrl: vi.fn(), TFileMock: class {} }));
 
 vi.mock('obsidian', () => ({
   App: class {},
-  TFile: class {},
+  TFile: TFileMock,
+  arrayBufferToBase64: (buffer: ArrayBuffer) => Buffer.from(buffer).toString('base64'),
   requestUrl,
 }));
 
+import { TFile } from 'obsidian';
 import { AnkiConnector } from '../src/sync/AnkiConnector';
+import { pluginNoteQuery } from '../src/sync/ankiSearch';
 import { legacySourceTag, sourceTag } from '../src/sync/sourceTags';
-import { getStoredMediaFilename } from '../src/sync/imageUtils';
 import {
   DEFAULT_SETTINGS,
   describeConnection,
@@ -18,7 +21,9 @@ import {
   type AnkiNoteInfo,
 } from '../src/sync/types';
 import { REQUEST_TIMEOUT_MS, RETRY_BACKOFF_BASE_MS, SYNC_HASH_TAG_PREFIX } from '../src/constants';
+import { sanitizeMediaFilename } from '../src/sync/imageUtils';
 import { installFakeAnki } from './fakeAnki';
+import { deletionCandidate } from './deletionCandidate';
 
 const settings = { ...DEFAULT_SETTINGS, useNoteBased: true };
 const deckSettings = { ...DEFAULT_SETTINGS, useNoteBased: false };
@@ -56,7 +61,7 @@ function queryOf(request: { params?: Record<string, unknown> }): string {
 
 function deckLookups(deckName: string) {
   return requests('findNotes').filter(
-    (request) => request.params?.query === `deck:"${deckName}" tag:panda-zap`
+    (request) => request.params?.query === pluginNoteQuery({ deckName })
   );
 }
 
@@ -71,6 +76,27 @@ function note(noteId: number, front: string, back: string, tags: string[]): Anki
     tags,
   };
 }
+
+function localImage() {
+  let contents = 'original image';
+  const imageFile = Object.assign(new TFileMock(), {
+    name: 'image.png',
+    path: 'assets/topic/image.png',
+    stat: { size: 100 },
+  });
+  const imageApp = {
+    metadataCache: { getFirstLinkpathDest: vi.fn(() => imageFile) },
+    vault: { readBinary: vi.fn(async () => new TextEncoder().encode(contents).buffer) },
+  } as unknown as ConstructorParameters<typeof AnkiConnector>[1];
+  return {
+    app: imageApp,
+    replace(bytes: string) {
+      contents = bytes;
+    },
+  };
+}
+
+const imageCards = [{ question: 'Q', answer: 'A', image: 'image.png' }];
 
 describe('AnkiConnector', () => {
   beforeEach(() => {
@@ -206,7 +232,9 @@ describe('AnkiConnector', () => {
     const result = await new AnkiConnector(settings, app).syncCards(
       [{ question: 'Q', answer: 'A' }],
       'mine.md',
-      'Q: Q\nA: A'
+      'Q: Q\nA: A',
+      true,
+      [deletionCandidate(11, 'mine.md')]
     );
 
     expect(result.cards).toEqual([
@@ -216,26 +244,29 @@ describe('AnkiConnector', () => {
         reason: 'Anki returned invalid note ID from addNote',
       },
     ]);
+    expect(result.withheldDeletionIds).toEqual([11]);
+    expect(requests('deleteNotes')).toEqual([]);
   });
 
   it('reports a failed deletion when deleteNotes does not return null', async () => {
-    const mineSourceTag = sourceTag('mine.md');
     requestUrl.mockImplementation(async (options: { body: string }) => {
       const action = parseRequest(options.body).action;
       if (action === 'version') return response(6);
-      if (action === 'createDeck') return response(1);
       if (action === 'findNotes') return response([11]);
-      if (action === 'notesInfo') return response([note(11, 'Old', 'A', [mineSourceTag])]);
+      if (action === 'notesInfo')
+        return response([note(11, 'Old', 'A', ['panda-zap', sourceTag('mine.md')])]);
       if (action === 'deleteNotes') return response(true);
       throw new Error(`Unexpected action: ${action}`);
     });
 
-    const result = await new AnkiConnector(settings, app).syncCards(
+    const connector = new AnkiConnector(settings, app);
+    const analysis = await connector.analyzeSyncOperation([], 'mine.md');
+    const result = await connector.syncCards(
       [],
       'mine.md',
       'Q: Q\nA: A',
       true,
-      [11]
+      analysis.cardsToDelete
     );
 
     expect(result.deletion).toEqual({
@@ -253,7 +284,9 @@ describe('AnkiConnector', () => {
       const request = parseRequest(options.body);
       if (request.action === 'version') return response(6);
       if (request.action === 'findNotes') {
-        return response(queryOf(request).includes(`tag:${mineSourceTag}`) ? [] : [11, 22]);
+        return response(
+          queryOf(request).endsWith(pluginNoteQuery({ sourceTag: mineSourceTag })) ? [] : [11, 22]
+        );
       }
       if (request.action === 'notesInfo') {
         return response([
@@ -430,7 +463,7 @@ describe('AnkiConnector', () => {
       };
       if (body.action === 'version') return response(6);
       if (body.action === 'findNotes') {
-        expect(body.params?.query).not.toContain(`tag:${legacyTag}`);
+        expect(queryOf(body).endsWith(pluginNoteQuery({ sourceTag: legacyTag }))).toBe(false);
         // The broad deck cache can see the sibling note, but source-specific
         // deletion lookup must not claim it.
         return response(
@@ -468,9 +501,12 @@ describe('AnkiConnector', () => {
       if (body.action === 'version') return response(6);
       if (body.action === 'createDeck') return response(1);
       if (body.action === 'findNotes') {
-        return response(body.params?.query?.includes(`tag:${hashedTag}`) ? [] : [42]);
+        return response(
+          queryOf(body).endsWith(pluginNoteQuery({ sourceTag: hashedTag })) ? [] : [42]
+        );
       }
-      if (body.action === 'notesInfo') return response([note(42, 'Q', 'A', [legacyTag])]);
+      if (body.action === 'notesInfo')
+        return response([note(42, 'Q', 'A', ['panda-zap', legacyTag])]);
       if (body.action === 'updateNoteTags') {
         expect(body.params).toMatchObject({ note: 42 });
         expect(body.params?.tags).toContain(hashedTag);
@@ -551,7 +587,7 @@ describe('AnkiConnector', () => {
       const analysis = await connector.analyzeSyncOperation(cards, path, content);
       expect(analysis.cardsToUpdate.map(({ existingCardId }) => existingCardId)).toEqual([21]);
       expect(analysis.cardsToDelete.map(({ existingCardId }) => existingCardId)).toEqual([22]);
-      const result = await connector.syncCards(cards, path, content, true, [22]);
+      const result = await connector.syncCards(cards, path, content, true, analysis.cardsToDelete);
 
       expect(result.cards[0]?.status).toBe('updated');
       expect(result.deletion?.deletedCount).toBe(1);
@@ -649,6 +685,26 @@ describe('AnkiConnector', () => {
         expect(anki.notes[1]?.back).toBe(ownership === 'exact' ? 'Updated' : 'Original');
       }
     );
+
+    it('withholds a confirmed legacy deletion when a colliding path appears before the delete', async () => {
+      const anki = sharedDeck([taggedNote(11, 'Removed question', [legacy])]);
+      const paths = [path];
+      const mutableApp = {
+        vault: { getMarkdownFiles: () => paths.map((entry) => ({ path: entry })) },
+      } as ConstructorParameters<typeof AnkiConnector>[1];
+      const connector = new AnkiConnector(settings, mutableApp);
+      const analysis = await connector.analyzeSyncOperation(cards, path, content);
+      expect(analysis.cardsToDelete.map(({ existingCardId }) => existingCardId)).toEqual([11]);
+
+      // The user creates a vault path with the same legacy tag while the dialog
+      // is open, so the legacy tag no longer proves ownership.
+      paths.push(sibling);
+      const result = await connector.syncCards(cards, path, content, true, analysis.cardsToDelete);
+
+      expect(result.deletion).toEqual({ deletedCount: 0, failed: false, staleCount: 1 });
+      expect(requests('deleteNotes')).toEqual([]);
+      expect(anki.notes.map(({ noteId }) => noteId)).toEqual([11, 12]);
+    });
   });
 
   it('does not add over a foreign note that shares a question in the default deck', async () => {
@@ -688,11 +744,11 @@ describe('AnkiConnector', () => {
       if (request.action === 'version') return response(6);
       if (request.action === 'findNotes') {
         const query = queryOf(request);
-        return response(query.includes(`tag:${mineTag}`) ? [11] : [11, 22]);
+        return response(query.endsWith(pluginNoteQuery({ sourceTag: mineTag })) ? [11] : [11, 22]);
       }
       if (request.action === 'notesInfo') {
         return response([
-          note(11, 'Removed', 'answer', [mineTag]),
+          note(11, 'Removed', 'answer', ['panda-zap', mineTag]),
           note(22, 'Kept', 'answer', [otherTag]),
         ]);
       }
@@ -706,12 +762,77 @@ describe('AnkiConnector', () => {
     );
     expect(analysis.cardsToDelete.map((card) => card.existingCardId)).toEqual([11]);
     expect(requests('findNotes').map((request) => request.params?.query)).toContain(
-      `deck:"Default" tag:panda-zap tag:${mineTag}`
+      pluginNoteQuery({ deckName: 'Default', sourceTag: mineTag })
     );
 
-    const result = await connector.syncCards([], 'mine.md', undefined, true, [11]);
-    expect(result.deletion).toEqual({ deletedCount: 1, failed: false });
+    const result = await connector.syncCards(
+      [],
+      'mine.md',
+      undefined,
+      true,
+      analysis.cardsToDelete
+    );
+    expect(result.deletion).toEqual({ deletedCount: 1, failed: false, deletedIds: [11] });
     expect(requests('deleteNotes').map((request) => request.params?.notes)).toEqual([[11]]);
+  });
+
+  it('keeps analysis in the literal deck when a sibling deck matches its wildcards', async () => {
+    const path = 'Folder/Topic (draft)_1.md';
+    const deckName = 'Folder::Topic (draft)_1';
+    const tag = sourceTag(path);
+    installFakeAnki(requestUrl, {
+      notes: [
+        { noteId: 11, front: 'Old', back: 'answer', tags: ['panda-zap', tag], cards: [11] },
+        { noteId: 22, front: 'New', back: 'answer', tags: ['panda-zap', tag], cards: [22] },
+      ],
+      cards: [
+        { cardId: 11, note: 11, deckName: `${deckName}::Child` },
+        { cardId: 22, note: 22, deckName: 'Folder::Topic (draft)X1' },
+      ],
+    });
+
+    const card = { question: 'New', answer: 'answer' };
+    const analysis = await new AnkiConnector(settings, app).analyzeSyncOperation([card], path);
+    expect(analysis.cardsToAdd).toEqual([{ card, deckName }]);
+    expect(analysis.cardsToDelete.map((entry) => entry.existingCardId)).toEqual([11]);
+    expect(requests('notesInfo').map(({ params }) => params?.notes)).toEqual([[11], [11]]);
+  });
+
+  it('detects only exact source tags for sync on save and emptied notes', async () => {
+    const path = 'Folder/Topic (draft)_1.md';
+    const tag = sourceTag(path);
+    const legacy = legacySourceTag(path);
+    const anki = installFakeAnki(requestUrl, {
+      notes: [
+        { noteId: 11, front: 'Q', back: 'A', tags: ['panda-zap', tag, `${tag}::Child`], cards: [] },
+        {
+          noteId: 22,
+          front: 'Q',
+          back: 'A',
+          tags: ['panda-zap', tag.replace(/_/g, 'X')],
+          cards: [],
+        },
+        {
+          noteId: 33,
+          front: 'Q',
+          back: 'A',
+          tags: ['panda-zap', `${tag}::Child`, `${legacy}::Child`],
+          cards: [],
+        },
+      ],
+    });
+
+    const connector = new AnkiConnector(settings, app);
+    expect(await connector.hasNotesForSourceTag(path)).toBe(true);
+    expect((await connector.analyzeSyncOperation([], path)).cardsToDelete).toMatchObject([
+      { existingCardId: 11 },
+    ]);
+    expect(requests('notesInfo').map(({ params }) => params?.notes)).toEqual([
+      [11, 33],
+      [11, 33],
+    ]);
+    anki.notes.shift();
+    expect(await connector.hasNotesForSourceTag(path)).toBe(false);
   });
 
   it('finds an emptied note by exact source tag after its deck override was removed', async () => {
@@ -724,7 +845,7 @@ describe('AnkiConnector', () => {
       if (request.action === 'version') return response(6);
       if (request.action === 'findNotes') return response([11]);
       if (request.action === 'notesInfo') {
-        return response([note(11, 'Removed', 'answer', [hashedTag])]);
+        return response([note(11, 'Removed', 'answer', ['panda-zap', hashedTag])]);
       }
       if (request.action === 'deleteNotes') return response(null);
       throw new Error(`Unexpected action: ${request.action}`);
@@ -734,104 +855,129 @@ describe('AnkiConnector', () => {
     const analysis = await connector.analyzeSyncOperation([], 'mine.md', 'Nothing left here');
     const queries = requests('findNotes').map(queryOf);
     // One exact-tag lookup: no deck filter and no shared legacy tag.
-    expect(queries).toEqual([`tag:panda-zap tag:${hashedTag}`]);
+    expect(queries).toEqual([pluginNoteQuery({ sourceTag: hashedTag })]);
     expect(queries.join(' ')).not.toContain('deck:');
     expect(analysis.cardsToDelete.map((card) => card.existingCardId)).toEqual([11]);
 
-    const result = await connector.syncCards([], 'mine.md', 'Nothing left here', true, [11]);
-    expect(result.deletion).toEqual({ deletedCount: 1, failed: false });
+    const result = await connector.syncCards(
+      [],
+      'mine.md',
+      'Nothing left here',
+      true,
+      analysis.cardsToDelete
+    );
+    expect(result.deletion).toEqual({ deletedCount: 1, failed: false, deletedIds: [11] });
     expect(requests('deleteNotes').map((request) => request.params?.notes)).toEqual([[11]]);
     // A deletion-only sync must not leave an empty deck behind.
     expect(requestUrl.mock.calls.map(actionOf)).not.toContain('createDeck');
   });
 
-  it('does not re-analyse deletions when the confirmed ID list is empty', async () => {
-    requestUrl.mockImplementation(async (options: { body: string }) => {
-      const request = parseRequest(options.body);
-      if (request.action === 'version') return response(6);
-      throw new Error(`Unexpected action: ${request.action}`);
+  it.each([undefined, []])(
+    'does not re-analyse without confirmed deletion snapshots (%j)',
+    async (confirmed) => {
+      requestUrl.mockImplementation(async (options: { body: string }) => {
+        const request = parseRequest(options.body);
+        if (request.action === 'version') return response(6);
+        throw new Error(`Unexpected action: ${request.action}`);
+      });
+
+      const result = await new AnkiConnector(settings, app).syncCards(
+        [],
+        'mine.md',
+        'Nothing left here',
+        true,
+        confirmed
+      );
+
+      expect(result.deletion).toBeUndefined();
+      expect(requestUrl.mock.calls.map(actionOf)).toEqual(['version']);
+    }
+  );
+
+  it('does not delete a newly discovered candidate that was never confirmed', async () => {
+    const connector = new AnkiConnector(settings, app);
+    const notePath = 'mine.md';
+    const tags = ['panda-zap', sourceTag(notePath)];
+    const anki = installFakeAnki(requestUrl, {
+      notes: [{ noteId: 11, front: 'Old', back: 'A', tags, cards: [] }],
     });
+    const analysis = await connector.analyzeSyncOperation([], notePath);
+    const confirmed = Object.freeze(analysis.cardsToDelete);
+    anki.notes.push({ noteId: 22, front: 'New', back: 'A', tags, cards: [] });
 
-    const result = await new AnkiConnector(settings, app).syncCards(
-      [],
-      'mine.md',
-      'Nothing left here',
-      true,
-      []
-    );
+    const result = await connector.syncCards([], notePath, undefined, true, confirmed);
 
-    expect(result.deletion).toBeUndefined();
-    expect(requestUrl.mock.calls.map(actionOf)).toEqual(['version']);
+    expect(result.deletion).toEqual({ deletedCount: 1, failed: false, deletedIds: [11] });
+    expect(formatSyncResult(result)).toContain('Deleted 1 notes from Anki');
+    expect(anki.notes.map((entry) => entry.noteId)).toEqual([22]);
+    expect(anki.requests.slice(-2)).toEqual([
+      expect.objectContaining({ action: 'notesInfo', params: { notes: [11] } }),
+      expect.objectContaining({ action: 'deleteNotes', params: { notes: [11] } }),
+    ]);
   });
 
-  it('deletes only the immutable confirmed IDs that still pass fresh ownership checks', async () => {
+  it('deletes only confirmed candidates that still pass fresh ownership checks', async () => {
     const connector = new AnkiConnector(settings, app);
     const mineSourceTag = sourceTag('mine.md');
     const otherTag = sourceTag('other.md');
-    const confirmedIds = Object.freeze([11, 12, 13]);
-    const notes = [
-      note(11, 'Retagged', 'A', [otherTag]),
-      note(12, 'Stale', 'A', [mineSourceTag]),
-      note(13, 'Q', 'A', [mineSourceTag]),
-    ];
-
-    requestUrl.mockImplementation(async (options: { body: string }) => {
-      const body = JSON.parse(options.body) as {
-        action: string;
-        params?: { query?: string; notes?: number[] };
-      };
-      if (body.action === 'version') return response(6);
-      if (body.action === 'createDeck') return response(1);
-      if (body.action === 'findNotes') {
-        const query = body.params?.query ?? '';
-        const deletionLookup =
-          query.includes(`tag:${mineSourceTag}`) || query.includes('tag:source:');
-        return response(deletionLookup ? [11, 12, 13] : []);
-      }
-      if (body.action === 'notesInfo') {
-        const asked = body.params?.notes ?? [];
-        return response(notes.filter((entry) => asked.includes(entry.noteId)));
-      }
-      if (body.action === 'addNote') return response(99);
-      if (body.action === 'deleteNotes') {
-        expect(body.params?.notes).toEqual([12]);
-        return response(null);
-      }
-      throw new Error(`Unexpected action: ${body.action}`);
+    const anki = installFakeAnki(requestUrl, {
+      notes: [
+        {
+          noteId: 11,
+          front: 'Retagged',
+          back: 'A',
+          tags: ['panda-zap', mineSourceTag],
+          cards: [21],
+        },
+        { noteId: 12, front: 'Stale', back: 'A', tags: ['panda-zap', mineSourceTag], cards: [22] },
+        { noteId: 13, front: 'Q', back: 'A', tags: ['panda-zap', mineSourceTag], cards: [23] },
+      ],
+      cards: [
+        { cardId: 21, note: 11, deckName: 'mine' },
+        { cardId: 22, note: 12, deckName: 'mine' },
+        { cardId: 23, note: 13, deckName: 'mine' },
+      ],
     });
+    const cards = [{ question: 'Q', answer: 'A' }];
 
-    const result = await connector.syncCards(
-      [{ question: 'Q', answer: 'A' }],
-      'mine.md',
-      'Q: Q\nA: A',
-      true,
-      confirmedIds
-    );
+    const analysis = await connector.analyzeSyncOperation(cards, 'mine.md');
+    expect(analysis.cardsToDelete.map((card) => card.existingCardId)).toEqual([11, 12]);
+    const confirmed = Object.freeze(analysis.cardsToDelete);
+    // A confirmed note is retagged in Anki while the dialog sits open.
+    anki.notes[0].tags = ['panda-zap', otherTag];
 
-    expect(result.deletion).toEqual({ deletedCount: 1, failed: false });
+    const result = await connector.syncCards(cards, 'mine.md', 'Q: Q\nA: A', true, confirmed);
+
+    expect(result.deletion).toEqual({
+      deletedCount: 1,
+      failed: false,
+      staleCount: 1,
+      deletedIds: [12],
+    });
     expect(formatSyncResult(result)).toContain('Deleted 1 notes from Anki');
-    expect(confirmedIds).toEqual([11, 12, 13]);
+    expect(confirmed.map((card) => card.existingCardId)).toEqual([11, 12]);
     expect(requests('deleteNotes').map((request) => request.params?.notes)).toEqual([[12]]);
   });
 
   it('reports a failed deletion instead of a silent success', async () => {
-    const mineSourceTag = sourceTag('mine.md');
     requestUrl.mockImplementation(async (options: { body: string }) => {
       const action = parseRequest(options.body).action;
       if (action === 'version') return response(6);
-      if (action === 'createDeck') return response(1);
       if (action === 'findNotes') return response([11]);
-      if (action === 'notesInfo') return response([note(11, 'Old', 'A', [mineSourceTag])]);
+      if (action === 'notesInfo')
+        return response([note(11, 'Old', 'A', ['panda-zap', sourceTag('mine.md')])]);
       if (action === 'deleteNotes') return response(null, 'delete failed');
       throw new Error(`Unexpected action: ${action}`);
     });
 
-    const result = await new AnkiConnector(settings, app).syncCards(
+    const connector = new AnkiConnector(settings, app);
+    const analysis = await connector.analyzeSyncOperation([], 'mine.md');
+    const result = await connector.syncCards(
       [],
       'mine.md',
       'Q: Q\nA: A',
       true,
-      [11]
+      analysis.cardsToDelete
     );
 
     expect(result.deletion).toEqual({ deletedCount: 0, failed: true, reason: 'delete failed' });
@@ -865,22 +1011,17 @@ describe('AnkiConnector', () => {
   });
 
   it('aborts a card when its image cannot be uploaded', async () => {
-    const connector = new AnkiConnector(settings, app);
-    vi.spyOn(
-      connector as unknown as { uploadImageToAnki: () => Promise<string> },
-      'uploadImageToAnki'
-    ).mockRejectedValue(new Error('media failed'));
+    const connector = new AnkiConnector(settings, localImage().app);
     requestUrl.mockImplementation(async (options: { body: string }) => {
       const action = parseRequest(options.body).action;
       if (action === 'version') return response(6);
       if (action === 'createDeck') return response(1);
+      if (action === 'findNotes') return response([]);
+      if (action === 'storeMediaFile') return response(null, 'media failed');
       throw new Error(`Unexpected action: ${action}`);
     });
 
-    const result = await connector.syncCards(
-      [{ question: 'Q', answer: 'A', image: 'image.png' }],
-      'mine.md'
-    );
+    const result = await connector.syncCards(imageCards, 'mine.md');
     expect(result.cards).toEqual([
       {
         card: { question: 'Q', answer: 'A', image: 'image.png' },
@@ -893,35 +1034,318 @@ describe('AnkiConnector', () => {
     expect(requestUrl.mock.calls.map(actionOf)).not.toContain('updateNoteFields');
   });
 
-  it('compares image cards using the exact stored media filename', async () => {
-    const imageFile = {
+  it('keeps the old Anki note when a renamed question cannot upload its image', async () => {
+    const path = 'mine.md';
+    const image = Object.assign(new TFile(), {
       name: 'image.png',
-      path: 'assets/topic/image.png',
-      stat: { size: 100 },
-    };
+      path: 'image.png',
+      stat: { size: 1 },
+    });
     const imageApp = {
-      metadataCache: { getFirstLinkpathDest: vi.fn(() => imageFile) },
+      metadataCache: { getFirstLinkpathDest: () => image },
+      vault: { readBinary: async () => new ArrayBuffer(1) },
     } as unknown as ConstructorParameters<typeof AnkiConnector>[1];
-    const connector = new AnkiConnector(settings, imageApp);
-    const mineSourceTag = sourceTag('mine.md');
-    const storedFilename = getStoredMediaFilename(imageApp, 'image.png', 'mine.md');
+    const connector = new AnkiConnector(deckSettings, imageApp);
+    const anki = installFakeAnki(requestUrl, {
+      notes: [
+        {
+          noteId: 11,
+          front: 'Original question',
+          back: 'Answer',
+          tags: ['panda-zap', sourceTag(path)],
+          cards: [110],
+        },
+      ],
+      cards: [{ cardId: 110, note: 11, deckName: 'Default' }],
+    });
+    const replacement = { question: 'Renamed question', answer: 'Answer', image: 'image.png' };
+    const analysis = await connector.analyzeSyncOperation([replacement], path);
+    expect(analysis.cardsToAdd.map(({ card }) => card)).toEqual([replacement]);
+    const confirmed = analysis.cardsToDelete;
+    expect(confirmed.map(({ existingCardId }) => existingCardId)).toEqual([11]);
 
-    requestUrl.mockImplementation(async (options: { body: string }) => {
-      const action = parseRequest(options.body).action;
-      if (action === 'version') return response(6);
-      if (action === 'findNotes') return response([11]);
-      if (action === 'notesInfo') {
-        return response([note(11, 'Q', `A<br><img src="${storedFilename}">`, [mineSourceTag])]);
+    anki.failActions.add('storeMediaFile');
+    const result = await connector.syncCards([replacement], path, undefined, true, confirmed);
+
+    expect(result.cards).toEqual([
+      { card: replacement, status: 'image-failed', reason: 'storeMediaFile failed' },
+    ]);
+    expect(result.withheldDeletionIds).toEqual([11]);
+    expect(result.deletion).toBeUndefined();
+    expect(formatSyncResult(result)).toContain(
+      'Withheld 1 confirmed deletion because a card could not be saved.'
+    );
+    expect(requests('storeMediaFile')).toHaveLength(1);
+    expect(requests('deleteNotes')).toEqual([]);
+    expect(anki.notes.map(({ noteId }) => noteId)).toEqual([11]);
+    expect(anki.cards.map(({ cardId }) => cardId)).toEqual([110]);
+  });
+
+  it('previews and updates changed bytes at the same path without overwriting the old image', async () => {
+    const image = localImage();
+    const connector = new AnkiConnector(deckSettings, image.app);
+    const anki = installFakeAnki(requestUrl);
+    expect((await connector.syncCards(imageCards, 'mine.md')).cards[0].status).toBe('added');
+    const [originalFilename] = anki.media;
+    const originalBack = anki.notes[0].back;
+    anki.notes.push({ noteId: 99, front: 'A copy', back: originalBack, tags: [], cards: [] });
+    connector.invalidateCache();
+
+    image.replace('replacement image');
+    const analysis = await connector.analyzeSyncOperation(imageCards, 'mine.md');
+    expect(analysis.cardsToUpdate).toHaveLength(1);
+    expect(requests('storeMediaFile')).toHaveLength(1); // Only the original add wrote media.
+
+    expect((await connector.syncCards(imageCards, 'mine.md')).cards[0].status).toBe('updated');
+    const [, replacementFilename] = anki.media;
+    expect(replacementFilename).toMatch(/^pandazap_v2_[a-f0-9]{32}_image\.png$/);
+    expect(replacementFilename).not.toBe(originalFilename);
+    expect(requests('storeMediaFile').map((request) => request.params)).toEqual([
+      {
+        filename: originalFilename,
+        data: Buffer.from('original image').toString('base64'),
+        deleteExisting: false,
+      },
+      {
+        filename: replacementFilename,
+        data: Buffer.from('replacement image').toString('base64'),
+        deleteExisting: false,
+      },
+    ]);
+    expect(anki.notes[0].back).toBe(`A<br><img src="${replacementFilename}">`);
+    expect(anki.notes[1].back).toBe(originalBack);
+    expect(await connector.filterUnreferencedMedia([originalFilename])).toEqual([]);
+
+    connector.invalidateCache();
+    expect((await connector.analyzeSyncOperation(imageCards, 'mine.md')).cardsToUpdate).toEqual([]);
+    expect((await connector.syncCards(imageCards, 'mine.md')).cards[0].status).toBe(
+      'skipped-identical'
+    );
+    expect(requests('storeMediaFile')).toHaveLength(2);
+    expect(requests('updateNoteFields')).toHaveLength(1);
+
+    anki.media = [originalFilename];
+    expect((await connector.syncCards(imageCards, 'mine.md')).cards[0].status).toBe(
+      'skipped-identical'
+    );
+    expect(anki.media).toEqual([originalFilename, replacementFilename]);
+    expect(requests('updateNoteFields')).toHaveLength(1);
+  });
+
+  it.each(['manual', 'silent'])(
+    'does not write changed image bytes on a protected %s sync',
+    async (mode) => {
+      const image = localImage();
+      const connector = new AnkiConnector(
+        { ...deckSettings, overwriteAnkiEdits: mode === 'silent' },
+        image.app
+      );
+      const anki = installFakeAnki(requestUrl);
+      expect((await connector.syncCards(imageCards, 'mine.md')).cards[0].status).toBe('added');
+      connector.invalidateCache();
+
+      image.replace('replacement image');
+      const analysis = await connector.analyzeSyncOperation(imageCards, 'mine.md');
+      expect(analysis.cardsToUpdate).toHaveLength(1);
+      // Edit after the preview so a stale cached note cannot miss the conflict.
+      const note = anki.notes[0];
+      note.back = `Edited in Anki<br>${note.back}`;
+      const editedBack = note.back;
+      const tags = [...note.tags];
+      const files = [...anki.media];
+      anki.requests.length = 0;
+
+      const result = await connector.syncCards(
+        imageCards,
+        'mine.md',
+        undefined,
+        false,
+        undefined,
+        false,
+        {
+          skipConflicts: mode === 'silent',
+        }
+      );
+      expect(result.cards[0].status).toBe('conflict');
+      expect(anki.requests.map(({ action }) => action)).toEqual(['version', 'notesInfo']);
+      expect(anki.media).toEqual(files);
+      expect(note.back).toBe(editedBack);
+      expect(note.tags).toEqual(tags);
+      if (mode === 'manual') {
+        connector.invalidateCache();
+        expect(
+          (await connector.analyzeSyncOperation(imageCards, 'mine.md')).cardsInConflict
+        ).toHaveLength(1);
       }
-      throw new Error(`Unexpected action: ${action}`);
+    }
+  );
+
+  it('protects an edit made while uploading a replacement image', async () => {
+    const image = localImage();
+    const connector = new AnkiConnector(deckSettings, image.app);
+    const anki = installFakeAnki(requestUrl);
+    expect((await connector.syncCards(imageCards, 'mine.md')).cards[0].status).toBe('added');
+    connector.invalidateCache();
+
+    const note = anki.notes[0];
+    const editedBack = `Edited in Anki<br>${note.back}`;
+    const originalTags = [...note.tags];
+    const [originalFilename] = anki.media;
+    image.replace('replacement image');
+    anki.onStoreMediaFile = () => {
+      note.back = editedBack;
+    };
+
+    expect((await connector.syncCards(imageCards, 'mine.md')).cards[0].status).toBe('conflict');
+    expect(note.back).toBe(editedBack);
+    expect(note.tags).toEqual(originalTags);
+    expect(requests('updateNoteFields')).toHaveLength(0);
+    const [, unusedFilename] = anki.media;
+    expect(unusedFilename).not.toBe(originalFilename);
+    expect(await connector.filterUnreferencedMedia(anki.media)).toEqual([unusedFilename]);
+  });
+
+  it('reports a conflict when a matched note is deleted while its image uploads', async () => {
+    const image = localImage();
+    const connector = new AnkiConnector(deckSettings, image.app);
+    const anki = installFakeAnki(requestUrl);
+    expect((await connector.syncCards(imageCards, 'mine.md')).cards[0].status).toBe('added');
+    connector.invalidateCache();
+
+    const note = anki.notes[0];
+    image.replace('replacement image');
+    anki.onStoreMediaFile = () => {
+      anki.notes = anki.notes.filter((entry) => entry.noteId !== note.noteId);
+      anki.cards = anki.cards.filter((card) => card.note !== note.noteId);
+    };
+    requestUrl.mockClear();
+
+    const result = await connector.syncCards(imageCards, 'mine.md');
+
+    expect(result.cards).toEqual([
+      {
+        card: imageCards[0],
+        status: 'conflict',
+        deckName: 'Default',
+        reason: 'changed in Anki',
+      },
+    ]);
+    expect(anki.notes).toEqual([]);
+    expect(requests('addNote')).toHaveLength(0);
+    expect(requests('updateNoteFields')).toHaveLength(0);
+  });
+
+  it('protects a legacy note edited while its image uploads without a fingerprint', async () => {
+    const image = localImage();
+    const connector = new AnkiConnector(deckSettings, image.app);
+    const anki = installFakeAnki(requestUrl);
+    expect((await connector.syncCards(imageCards, 'mine.md')).cards[0].status).toBe('added');
+    connector.invalidateCache();
+
+    const note = anki.notes[0];
+    note.tags = note.tags.filter((tag) => !tag.startsWith(SYNC_HASH_TAG_PREFIX));
+    const originalTags = [...note.tags];
+    const editedBack = `Edited in Anki<br>${note.back}`;
+    image.replace('replacement image');
+    anki.onStoreMediaFile = () => {
+      note.back = editedBack;
+    };
+
+    const result = await connector.syncCards(imageCards, 'mine.md');
+
+    expect(result.cards).toEqual([
+      {
+        card: imageCards[0],
+        status: 'conflict',
+        deckName: 'Default',
+        reason: 'changed in Anki',
+      },
+    ]);
+    expect(note.back).toBe(editedBack);
+    expect(note.tags).toEqual(originalTags);
+    expect(requests('updateNoteFields')).toHaveLength(0);
+    expect(requests('updateNoteTags')).toHaveLength(0);
+  });
+
+  it('keeps edited media and uses the actual filename Anki returns for a shared image', async () => {
+    const image = localImage();
+    const connector = new AnkiConnector(deckSettings, image.app);
+    const anki = installFakeAnki(requestUrl);
+    const cards = [
+      { question: 'Q1', answer: 'A1', image: 'image.png' },
+      { question: 'Q2', answer: 'A2', image: 'image.png' },
+    ];
+    expect((await connector.syncCards(cards, 'mine.md')).cards.map((card) => card.status)).toEqual([
+      'added',
+      'added',
+    ]);
+    connector.invalidateCache();
+
+    image.replace('replacement image');
+    const replacementData = Buffer.from('replacement image').toString('base64');
+    const requested = sanitizeMediaFilename(
+      'image.png',
+      'mine.md',
+      'assets/topic/image.png',
+      replacementData
+    );
+    const editedData = Buffer.from('edited in Anki').toString('base64');
+    anki.media.push(requested);
+    anki.mediaContents.set(requested, editedData);
+    requestUrl.mockClear();
+
+    const result = await connector.syncCards(cards, 'mine.md');
+
+    expect(result.cards.map((card) => card.status)).toEqual(['updated', 'updated']);
+    const stores = requests('storeMediaFile');
+    expect(stores).toHaveLength(2);
+    expect(stores.every((request) => request.params?.deleteExisting === false)).toBe(true);
+    const dot = requested.lastIndexOf('.');
+    const sha1 = createHash('sha1').update(Buffer.from(replacementData, 'base64')).digest('hex');
+    const actual = `${requested.slice(0, dot)}-${sha1}${requested.slice(dot)}`;
+    expect(anki.media).toContain(actual);
+    expect(anki.mediaContents.get(requested)).toBe(editedData);
+    for (const note of anki.notes) expect(note.back).toContain(`src="${actual}"`);
+    expect(await connector.filterUnreferencedMedia([requested, actual])).toEqual([requested]);
+
+    connector.invalidateCache();
+    expect((await connector.analyzeSyncOperation(cards, 'mine.md')).cardsToUpdate).toEqual([]);
+    const updatedBefore = requests('updateNoteFields').length;
+    expect((await connector.syncCards(cards, 'mine.md')).cards.map((card) => card.status)).toEqual([
+      'skipped-identical',
+      'skipped-identical',
+    ]);
+    expect(requests('storeMediaFile')).toHaveLength(2);
+    expect(requests('updateNoteFields')).toHaveLength(updatedBefore);
+  });
+
+  it('migrates a legacy image reference without rewriting or deleting its path-only file', async () => {
+    const connector = new AnkiConnector(deckSettings, localImage().app);
+    const legacyFilename = 'pandazap_00000010000002_image.png';
+    const anki = installFakeAnki(requestUrl, {
+      notes: [
+        {
+          noteId: 11,
+          front: 'Q',
+          back: `A<br><img src="${legacyFilename}">`,
+          tags: ['panda-zap', sourceTag('mine.md')],
+          cards: [12],
+        },
+      ],
+      cards: [{ cardId: 12, note: 11, deckName: 'Default' }],
+      media: [legacyFilename],
     });
 
-    const analysis = await connector.analyzeSyncOperation(
-      [{ question: 'Q', answer: 'A', image: 'image.png' }],
-      'mine.md'
-    );
-
-    expect(analysis.cardsToUpdate).toEqual([]);
+    expect(
+      (await connector.analyzeSyncOperation(imageCards, 'mine.md')).cardsToUpdate
+    ).toHaveLength(1);
+    expect((await connector.syncCards(imageCards, 'mine.md')).cards[0].status).toBe('updated');
+    const [, newFilename] = anki.media;
+    expect(anki.notes[0].back).toBe(`A<br><img src="${newFilename}">`);
+    expect(await connector.getPluginMediaFiles()).toEqual([legacyFilename, newFilename]);
+    expect(await connector.filterUnreferencedMedia([legacyFilename, newFilename])).toEqual([
+      legacyFilename,
+    ]);
   });
 
   it('reuses the analysis deck cache during sync', async () => {
@@ -934,7 +1358,7 @@ describe('AnkiConnector', () => {
         // The source-scoped deletion lookup sees nothing to delete here, so the
         // deck cache stays the only notesInfo lookup.
         const query = queryOf(request);
-        return response(query.includes(`tag:${mineSourceTag}`) ? [] : [11]);
+        return response(query.endsWith(pluginNoteQuery({ sourceTag: mineSourceTag })) ? [] : [11]);
       }
       if (request.action === 'notesInfo') return response([note(11, 'Q', 'A', [mineSourceTag])]);
       if (request.action === 'updateNoteTags') return response(null);
@@ -1217,7 +1641,7 @@ describe('AnkiConnector', () => {
       'mine.md',
       'Q: Q\nA: A',
       true,
-      [11],
+      [deletionCandidate(11)],
       false,
       {
         abort,
@@ -1343,5 +1767,66 @@ describe('AnkiConnector', () => {
     expect(anki.cards[0].deckName).toBe('other::renamed');
     expect(anki.notes[0].tags).toEqual(['panda-zap', oldTag]);
     expect(anki.notes[0].tags).not.toContain(newTag);
+  });
+
+  it('migrates literal hashed and legacy tags without matching a wildcard lookalike', async () => {
+    const path = 'Topic (draft)_1.md';
+    const deckName = 'Topic (draft)_1';
+    const hashed = sourceTag(path);
+    const legacy = legacySourceTag(path);
+    const lookalike = hashed.replace(/_/g, 'X');
+    const renamed = 'renamed.md';
+    const tags = [hashed, legacy, lookalike, legacy];
+    const anki = installFakeAnki(requestUrl, {
+      notes: tags.map((tag, index) => ({
+        noteId: index + 1,
+        tags: ['panda-zap', tag],
+        front: 'Q',
+        back: 'A',
+        cards: [index + 1],
+      })),
+      cards: [deckName, deckName, deckName, 'Topic (draft)X1'].map((name, index) => ({
+        cardId: index + 1,
+        note: index + 1,
+        deckName: name,
+      })),
+    });
+
+    const connector = new AnkiConnector(settings, appWithMarkdownPaths([renamed]));
+    // The lookalike tag and deck are never matched. Both legacy notes share
+    // the same Front, so the cross-deck legacy search cannot prove either one
+    // and leaves them in Anki as possible orphans.
+    expect(await connector.migrateSourceTag(path, renamed, 'Q: Q\nA: A')).toEqual({
+      migrated: 1,
+      unresolvedLegacy: true,
+    });
+    expect(anki.notes.map(({ tags }) => tags)).toEqual(
+      [sourceTag(renamed), legacy, lookalike, legacy].map((tag) => ['panda-zap', tag])
+    );
+    expect(anki.cards.map(({ deckName }) => deckName)).toEqual([
+      'renamed',
+      deckName,
+      deckName,
+      'Topic (draft)X1',
+    ]);
+  });
+
+  it('does not retag or move a note with only descendant source tags', async () => {
+    const path = 'Topic (draft)_1.md';
+    const tags = ['panda-zap', `${sourceTag(path)}::Child`, `${legacySourceTag(path)}::Child`];
+    const anki = installFakeAnki(requestUrl, {
+      notes: [{ noteId: 11, front: 'Q', back: 'A', tags, cards: [11] }],
+      cards: [{ cardId: 11, note: 11, deckName: 'Topic (draft)_1' }],
+    });
+
+    const connector = new AnkiConnector(settings, app);
+    expect(await connector.migrateSourceTag(path, 'renamed.md', 'Q: Q\nA: A')).toEqual({
+      migrated: 0,
+      unresolvedLegacy: false,
+    });
+    expect(requests('notesInfo').map(({ params }) => params?.notes)).toEqual([[11]]);
+    expect(requests('updateNoteTags')).toEqual([]);
+    expect(requests('changeDeck')).toEqual([]);
+    expect(anki.notes[0].tags).toEqual(tags);
   });
 });

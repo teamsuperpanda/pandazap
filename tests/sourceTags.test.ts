@@ -25,6 +25,14 @@ describe('sourceTagOwnership', () => {
     expect(sourceTagOwnership([legacy, foreign], tags)).toBeUndefined();
     expect(sourceTagOwnership([exact, legacy, foreign], tags)).toBeUndefined();
   });
+
+  it('keeps child tags of the unique hashed tag as the note’s own without counting them as a match', () => {
+    const tags = sourceTags('A B.md');
+    const [exact, legacy] = tags;
+
+    expect(sourceTagOwnership([exact, `${exact}::Child`], tags)).toBe('exact');
+    expect(sourceTagOwnership([`${exact}::Child`, `${legacy}::Child`], tags)).toBeUndefined();
+  });
 });
 
 /** Context for a note-based sync into the deck its own path targets. */

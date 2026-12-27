@@ -70,7 +70,9 @@ export function eligibleSourceTags(context: SourceTagContext): string[] {
 
 /**
  * Source tags are case-insensitive in Anki. A foreign source tag vetoes
- * ownership, even when the note also carries one of the expected tags.
+ * ownership, even when the note also carries one of the expected tags. Child
+ * tags under this note's unique hashed tag still belong to it, so a user can
+ * organise its cards in Anki's tag hierarchy without losing ownership.
  */
 export function sourceTagOwnership(
   tags: readonly string[] | undefined,
@@ -79,9 +81,14 @@ export function sourceTagOwnership(
   const normalized = tags?.map((tag) => tag.toLowerCase()) ?? [];
   const exactTag = hashed.toLowerCase();
   const legacyTag = legacy.toLowerCase();
+  const childTag = `${exactTag}::`;
   if (
     normalized.some(
-      (tag) => tag.startsWith(SOURCE_TAG_PREFIX) && tag !== exactTag && tag !== legacyTag
+      (tag) =>
+        tag.startsWith(SOURCE_TAG_PREFIX) &&
+        tag !== exactTag &&
+        tag !== legacyTag &&
+        !tag.startsWith(childTag)
     )
   ) {
     return undefined;
