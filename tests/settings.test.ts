@@ -157,6 +157,11 @@ describe('normalizeSettings', () => {
       'a blank profile',
       { notes: [{ noteId: 11, profile: '  ', cardIds: [11], fieldsHash: 'a'.repeat(64) }] },
     ],
+    ['missing card IDs', { notes: [{ noteId: 11, profile: null, fieldsHash: 'a'.repeat(64) }] }],
+    [
+      'non-array card IDs',
+      { notes: [{ noteId: 11, profile: null, cardIds: 11, fieldsHash: 'a'.repeat(64) }] },
+    ],
     ['a missing fields hash', { notes: [{ noteId: 11, profile: null, cardIds: [11] }] }],
     [
       'a malformed fields hash',

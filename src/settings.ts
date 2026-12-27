@@ -107,6 +107,7 @@ function normalizeLegacyNote(value: unknown): LegacyNoteIdentity | null {
   if (
     !isPositiveId(noteId) ||
     !(profile === null || (typeof profile === 'string' && profile.trim())) ||
+    !Array.isArray(cardIds) ||
     !ids.every(isPositiveId) ||
     new Set(ids).size !== ids.length ||
     typeof fieldsHash !== 'string' ||
