@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+- Fixed: turning off sync on save stops pending runs without showing a new sync status.
+- Fixed: deleting a note during a silent sync clears its status without clearing another note's status.
+- Fixed: unfinished Markdown image links no longer freeze card extraction.
+
 ## [1.3.1] - 2026-12-20
 - Updated development dependencies to their latest compatible releases.
 - Security advisories for Vite and minimatch no longer affect the dependency tree.
