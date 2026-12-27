@@ -166,6 +166,17 @@ function normalizePendingTagMigrations(value: unknown): PendingTagMigration[] {
   return migrations;
 }
 
+function normalizeUnresolvedLegacyTags(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const tags = new Set<string>();
+  for (const tag of value) {
+    if (typeof tag === 'string' && tag.toLowerCase().startsWith('source:')) {
+      tags.add(tag.toLowerCase());
+    }
+  }
+  return [...tags];
+}
+
 /**
  * Turns untrusted `data.json` content into a complete, valid settings object.
  * Unknown keys are dropped and every value is a known key with the expected type.
@@ -195,15 +206,19 @@ export function normalizeSettings(raw: unknown): PandaZapSettings {
       DEFAULT_SETTINGS.overwriteAnkiEdits
     ),
     pendingTagMigrations: normalizePendingTagMigrations(source.pendingTagMigrations),
+    unresolvedLegacyTags: normalizeUnresolvedLegacyTags(source.unresolvedLegacyTags),
   };
 }
 
 /**
- * User settings reset to their defaults. Pending rename migrations are internal
- * state, so a reset must not drop renames that have not reached Anki yet.
+ * User settings reset to their defaults without clearing internal rename state.
  */
 export function restoreDefaultSettings(settings: PandaZapSettings): PandaZapSettings {
-  return { ...DEFAULT_SETTINGS, pendingTagMigrations: settings.pendingTagMigrations };
+  return {
+    ...DEFAULT_SETTINGS,
+    pendingTagMigrations: settings.pendingTagMigrations,
+    unresolvedLegacyTags: settings.unresolvedLegacyTags,
+  };
 }
 
 /** The marker words every matcher and label must use, with defaults applied. */

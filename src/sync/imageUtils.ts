@@ -1,21 +1,8 @@
+import { createHash } from 'crypto';
 import { App, TFile, arrayBufferToBase64, requestUrl } from 'obsidian';
-import { stableHash } from './hashUtils';
 import { IMAGE_DOWNLOAD_TIMEOUT_MS, MEDIA_FILENAME_PREFIX } from '../constants';
 import { withTimeout } from './requestTimeout';
-
-/**
- * Dual FNV-like hash producing a 14-character base-36 string.
- * More collision-resistant than the 7-character stableHash, used for
- * media filenames where uniqueness across paths matters.
- */
-function mediaFileHash(value: string): string {
-  let second = 0x9e3779b9;
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    second = Math.imul(second ^ code, 0x85ebca6b);
-  }
-  return `${stableHash(value)}${(second >>> 0).toString(36).padStart(7, '0')}`;
-}
+import type { PreparedMedia } from './types';
 
 /**
  * Attach the original error as `cause` while targeting ES2018, where the
@@ -30,23 +17,18 @@ function errorWithCause(message: string, cause: unknown): Error {
 export function sanitizeMediaFilename(
   filename: string,
   notePath: string,
-  sourceIdentity?: string
+  sourceIdentity: string,
+  base64: string
 ): string {
   const base = (filename || 'image.png').replace(/[^a-zA-Z0-9._-]/g, '_');
-  const normalizedNotePath = notePath.replace(/\\/g, '/');
-  const normalizedSource = sourceIdentity?.replace(/\\/g, '/');
-  const h = mediaFileHash(
-    normalizedSource === undefined
-      ? normalizedNotePath
-      : `${normalizedNotePath}\0${normalizedSource}`
-  );
-  const dotIdx = base.lastIndexOf('.');
-  if (dotIdx > 0) {
-    const name = base.substring(0, dotIdx);
-    const ext = base.substring(dotIdx);
-    return `${MEDIA_FILENAME_PREFIX}${h}_${name}${ext}`;
-  }
-  return `${MEDIA_FILENAME_PREFIX}${h}_${base}`;
+  const source = JSON.stringify([notePath.replace(/\\/g, '/'), sourceIdentity.replace(/\\/g, '/')]);
+  const hash = createHash('sha256')
+    .update(source)
+    .update(base64, 'base64')
+    .digest('hex')
+    .slice(0, 32);
+  // Never write to the old path-only name. Other notes may still reference it.
+  return `${MEDIA_FILENAME_PREFIX}v2_${hash}_${base}`;
 }
 
 const IMG_SRC_PATTERN = /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi;
@@ -118,24 +100,24 @@ export function resolveImageSource(
   return file;
 }
 
-export function getStoredMediaFilename(
+export async function prepareImageMedia(
   app: App,
   imagePath: string,
   notePath: string
-): string | null {
+): Promise<PreparedMedia> {
   const source = resolveImageSource(app, imagePath, notePath);
-  if (!source) return null;
-
-  return getStoredMediaFilenameForSource(source, notePath);
-}
-
-export function getStoredMediaFilenameForSource(source: TFile | string, notePath: string): string {
-  if (typeof source === 'string') {
-    return sanitizeMediaFilename(getImageFilename(source), notePath, source);
+  if (typeof source !== 'string' && !(source instanceof TFile)) {
+    throw new Error(`Could not resolve image path: ${imagePath}`);
   }
 
-  const filename = source.name || getImageFilename(source.path);
-  return sanitizeMediaFilename(filename, notePath, source.path);
+  const sourceIdentity = typeof source === 'string' ? source : source.path;
+  const originalName =
+    (typeof source === 'string' ? '' : source.name) || getImageFilename(sourceIdentity);
+  const data =
+    typeof source === 'string'
+      ? await downloadImageToBase64(source)
+      : await readImageFileToBase64(app, source);
+  return { filename: sanitizeMediaFilename(originalName, notePath, sourceIdentity, data), data };
 }
 
 export async function readImageFileToBase64(app: App, file: TFile): Promise<string> {
