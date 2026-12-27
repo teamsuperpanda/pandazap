@@ -84,6 +84,8 @@ export interface PandaZapSettings {
    */
   overwriteAnkiEdits: boolean;
   pendingTagMigrations: PendingTagMigration[];
+  /** Legacy tags left in Anki when a rename could not prove ownership. */
+  unresolvedLegacyTags: string[];
 }
 
 export interface CardSyncInfo {
@@ -362,4 +364,5 @@ export const DEFAULT_SETTINGS: PandaZapSettings = {
   syncOnSave: false,
   overwriteAnkiEdits: false,
   pendingTagMigrations: [],
+  unresolvedLegacyTags: [],
 };

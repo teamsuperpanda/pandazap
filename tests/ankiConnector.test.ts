@@ -22,7 +22,13 @@ import { installFakeAnki } from './fakeAnki';
 
 const settings = { ...DEFAULT_SETTINGS, useNoteBased: true };
 const deckSettings = { ...DEFAULT_SETTINGS, useNoteBased: false };
-const app = {} as ConstructorParameters<typeof AnkiConnector>[1];
+const app = appWithMarkdownPaths([]);
+
+function appWithMarkdownPaths(paths: readonly string[]) {
+  return {
+    vault: { getMarkdownFiles: () => paths.map((path) => ({ path })) },
+  } as ConstructorParameters<typeof AnkiConnector>[1];
+}
 
 function response(result: unknown, error: string | null = null, status = 200) {
   return { status, json: { result, error } };
@@ -335,8 +341,8 @@ describe('AnkiConnector', () => {
   });
 
   it('recognizes and migrates a legacy truncated source tag', async () => {
-    const connector = new AnkiConnector(settings, app);
     const path = `${'long-folder/'.repeat(10)}mine.md`;
+    const connector = new AnkiConnector(settings, appWithMarkdownPaths([path]));
     const legacyTag = legacySourceTag(path);
     const hashedTag = sourceTag(path);
     expect(hashedTag).toHaveLength(80);
@@ -409,8 +415,8 @@ describe('AnkiConnector', () => {
   });
 
   it('recognizes and migrates a lossless legacy tag in a shared overridden deck', async () => {
-    const connector = new AnkiConnector(settings, app);
     const path = 'folder/mine.md';
+    const connector = new AnkiConnector(settings, appWithMarkdownPaths([path]));
     const legacyTag = legacySourceTag(path);
     const hashedTag = sourceTag(path);
 
@@ -456,6 +462,148 @@ describe('AnkiConnector', () => {
     expect(formatSyncResult(result)).toEqual(['Skipped (already up-to-date): Q -> Shared']);
     expect(requestUrl.mock.calls.map(actionOf)).toContain('updateNoteTags');
     expect(requestUrl.mock.calls.map(actionOf)).not.toContain('updateNoteFields');
+  });
+
+  describe('colliding legacy tags in a shared overridden deck', () => {
+    const path = 'a b.md';
+    const sibling = 'a_b.md';
+    const legacy = legacySourceTag(path);
+    const exact = sourceTag(path);
+    const siblingTag = sourceTag(sibling);
+    const content = 'Deck:: Shared\nQ: Same question\nA: Updated';
+    const cards = [{ question: 'Same question', answer: 'Updated' }];
+
+    function taggedNote(noteId: number, front: string, tags: string[]) {
+      return {
+        noteId,
+        front,
+        back: 'Original',
+        tags: ['panda-zap', ...tags],
+        cards: [noteId + 100],
+      };
+    }
+
+    function sharedDeck(notes: ReturnType<typeof taggedNote>[]) {
+      return installFakeAnki(requestUrl, {
+        notes,
+        cards: notes.map(({ noteId }) => ({
+          cardId: noteId + 100,
+          note: noteId,
+          deckName: 'Shared',
+        })),
+      });
+    }
+
+    it('prefers and deletes exact matches without touching a sibling carrying both tags', async () => {
+      expect(legacySourceTag(sibling)).toBe(legacy);
+      expect(siblingTag).not.toBe(exact);
+      const siblingMatch = taggedNote(11, 'Same question', [legacy, siblingTag]);
+      const siblingStale = taggedNote(12, 'Sibling question', [legacy, siblingTag]);
+      const anki = sharedDeck([
+        siblingMatch,
+        siblingStale,
+        taggedNote(21, 'Same question', [exact]),
+        taggedNote(22, 'Old question', [exact]),
+      ]);
+      const report = vi.fn();
+      const connector = new AnkiConnector(settings, appWithMarkdownPaths([path, sibling]), report);
+
+      const analysis = await connector.analyzeSyncOperation(cards, path, content);
+      expect(analysis.cardsToUpdate.map(({ existingCardId }) => existingCardId)).toEqual([21]);
+      expect(analysis.cardsToDelete.map(({ existingCardId }) => existingCardId)).toEqual([22]);
+      const result = await connector.syncCards(cards, path, content, true, [22]);
+
+      expect(result.cards[0]?.status).toBe('updated');
+      expect(result.deletion?.deletedCount).toBe(1);
+      expect(anki.notes.map(({ noteId }) => noteId)).toEqual([11, 12, 21]);
+      for (const note of anki.notes.filter(({ noteId }) => noteId < 20)) {
+        expect(note.tags).toEqual(['panda-zap', legacy, siblingTag]);
+        expect(note.back).toBe('Original');
+      }
+      expect(report).not.toHaveBeenCalled();
+    });
+
+    it('warns and leaves ambiguous legacy-only matches and stale cards untouched', async () => {
+      const anki = sharedDeck([
+        taggedNote(11, 'Same question', [legacy]),
+        taggedNote(12, 'Removed question', [legacy]),
+      ]);
+      const report = vi.fn();
+      const connector = new AnkiConnector(settings, appWithMarkdownPaths([path, sibling]), report);
+
+      const analysis = await connector.analyzeSyncOperation(cards, path, content);
+      expect(analysis.cardsToAdd).toEqual([]);
+      expect(analysis.cardsToUpdate).toEqual([]);
+      expect(analysis.cardsToDelete).toEqual([]);
+      expect(report).toHaveBeenCalledExactlyOnceWith(path);
+
+      const result = await connector.syncCards(cards, path, content, true, []);
+      expect(result.cards[0]).toMatchObject({
+        status: 'skipped-existing',
+        reason: 'uncertain source ownership',
+      });
+      expect(result.deletion).toBeUndefined();
+      expect(anki.requests.map(({ action }) => action)).not.toContain('addNote');
+      expect(anki.requests.map(({ action }) => action)).not.toContain('updateNoteFields');
+      expect(anki.requests.map(({ action }) => action)).not.toContain('updateNoteTags');
+      expect(anki.requests.map(({ action }) => action)).not.toContain('deleteNotes');
+      expect(report).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not use a sibling with both tags as a fallback or as proof of an earlier sync', async () => {
+      const anki = sharedDeck([taggedNote(11, 'Same question', [legacy, siblingTag])]);
+      const connector = new AnkiConnector(settings, appWithMarkdownPaths([path, sibling]));
+
+      await expect(connector.hasNotesForSourceTag(path, content)).resolves.toBe(false);
+      const analysis = await connector.analyzeSyncOperation(cards, path, content);
+      expect(analysis.cardsToUpdate).toEqual([]);
+      expect(analysis.cardsToAdd).toHaveLength(1);
+      await connector.syncCards(cards, path, content);
+
+      expect(anki.notes[0]).toEqual(taggedNote(11, 'Same question', [legacy, siblingTag]));
+      expect(anki.requests.map(({ action }) => action)).not.toContain('updateNoteTags');
+      expect(anki.requests.map(({ action }) => action)).not.toContain('updateNoteFields');
+    });
+
+    it('rechecks the ownership of a cached update target before writing', async () => {
+      const anki = sharedDeck([
+        taggedNote(11, 'Same question', [legacy]),
+        taggedNote(12, 'Old question', [legacy]),
+      ]);
+      const connector = new AnkiConnector(settings, appWithMarkdownPaths([path]));
+      const analysis = await connector.analyzeSyncOperation(cards, path, content);
+      expect(analysis.cardsToUpdate.map(({ existingCardId }) => existingCardId)).toEqual([11]);
+      expect(analysis.cardsToDelete.map(({ existingCardId }) => existingCardId)).toEqual([12]);
+      for (const note of anki.notes) note.tags.push(siblingTag);
+
+      const result = await connector.syncCards(cards, path, content);
+
+      expect(result.cards[0]?.status).toBe('skipped-existing');
+      expect(anki.notes).toEqual([
+        taggedNote(11, 'Same question', [legacy, siblingTag]),
+        taggedNote(12, 'Old question', [legacy, siblingTag]),
+      ]);
+    });
+
+    it.each(['exact', 'legacy'] as const)(
+      'checks for a new %s match before updating a cached legacy target',
+      async (ownership) => {
+        const anki = sharedDeck([taggedNote(11, 'Same question', [legacy])]);
+        const connector = new AnkiConnector(settings, appWithMarkdownPaths([path]));
+        const analysis = await connector.analyzeSyncOperation(cards, path, content);
+        expect(analysis.cardsToUpdate.map(({ existingCardId }) => existingCardId)).toEqual([11]);
+
+        anki.notes.push(taggedNote(12, 'Same question', [ownership === 'exact' ? exact : legacy]));
+        anki.cards.push({ cardId: 112, note: 12, deckName: 'Shared' });
+        const result = await connector.syncCards(cards, path, content);
+
+        expect(anki.notes[0]).toEqual(taggedNote(11, 'Same question', [legacy]));
+        expect(result.cards[0]?.status).toBe(
+          ownership === 'exact' ? 'updated' : 'skipped-existing'
+        );
+        expect(anki.notes[1]?.back).toBe(ownership === 'exact' ? 'Updated' : 'Original');
+      }
+    );
   });
 
   it('adds a note for a second source that shares a question in the default deck', async () => {

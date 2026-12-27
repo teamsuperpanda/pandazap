@@ -446,6 +446,33 @@ describe('note rename migration', () => {
     expect(analysis.cardsToDelete.map((card) => card.existingCardId)).toEqual([11]);
   });
 
+  it('does not migrate a legacy-only card if a vault sibling has the same source tag', async () => {
+    const content = 'Deck:: Shared\nQ: Same question\nA: Answer';
+    const fromPath = 'a b.md';
+    const sibling = 'a_b.md';
+    const harness = createHarness({ [fromPath]: content, [sibling]: content });
+    const plugin = await loadPlugin(harness);
+    const tag = legacySourceTag(fromPath);
+    addAnkiNote(anki, 11, ['panda-zap', tag], 'Shared', 'Same question');
+    addAnkiNote(anki, 12, ['panda-zap', tag], 'Shared', 'Removed question');
+
+    await renameTo(harness, plugin, fromPath, 'renamed.md', content);
+
+    expect(anki.notes[0]?.tags).toEqual(['panda-zap', tag]);
+    expect(notices.join('\n')).toContain('Older Anki cards');
+    expect(saveData).toHaveBeenLastCalledWith(
+      expect.objectContaining({ unresolvedLegacyTags: [tag] })
+    );
+
+    loadData.mockResolvedValueOnce(saveData.mock.lastCall?.[0]);
+    const reloaded = await loadPlugin(harness);
+    const analysis = await reloaded.analyzeSyncOperation(
+      createSyncContext([{ question: 'Same question', answer: 'New answer' }], sibling, content)
+    );
+    expect(analysis.cardsToUpdate).toEqual([]);
+    expect(analysis.cardsToDelete).toEqual([]);
+  });
+
   it('does not retag a legacy sibling that shares the Front of the renamed note', async () => {
     const deepFolder = `deep/${'d'.repeat(80)}`;
     const xPath = `${deepFolder}/x.md`;

@@ -51,6 +51,7 @@ describe('normalizeSettings', () => {
       syncOnSave: true,
       overwriteAnkiEdits: true,
       pendingTagMigrations: [],
+      unresolvedLegacyTags: [],
     });
   });
 
@@ -74,6 +75,15 @@ describe('normalizeSettings', () => {
       // A vault path is matched exactly, so surrounding spaces are kept.
       { fromPath: ' old/b.md ', toPath: ' new/b.md ' },
     ]);
+  });
+
+  it('preserves unresolved legacy source tags across loading and restoring defaults', () => {
+    const tags = ['source:a_b.md'];
+    const settings = normalizeSettings({
+      unresolvedLegacyTags: ['SOURCE:A_B.MD', tags[0], false, 'other'],
+    });
+    expect(settings.unresolvedLegacyTags).toEqual(tags);
+    expect(restoreDefaultSettings(settings).unresolvedLegacyTags).toEqual(tags);
   });
 
   it('drops a migration queue that is not an array', () => {

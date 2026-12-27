@@ -40,6 +40,7 @@ import {
   eligibleSourceTags,
   legacySourceTag,
   sourceTag,
+  sourceTagOwnership,
   sourceTags,
   type SourceTagContext,
 } from './sourceTags';
@@ -64,7 +65,11 @@ export class AnkiConnector {
   private client: AnkiConnectClient;
   private clientEndpoint: string;
 
-  constructor(settings: PandaZapSettings, app: App) {
+  constructor(
+    settings: PandaZapSettings,
+    app: App,
+    private readonly reportAmbiguousLegacy?: (notePath: string) => void
+  ) {
     this.settings = settings;
     this.app = app;
     this.cacheKey = cacheKeyFor(settings);
@@ -157,9 +162,23 @@ export class AnkiConnector {
     }
 
     const deckName = this.getDeckName(notePath, noteContent);
+    let legacyIsUnique: boolean | undefined;
+    const isUniqueLegacyPath = (path: string) => (legacyIsUnique ??= this.isUniqueLegacyPath(path));
+    let ambiguousLegacy = false;
 
     for (const card of cards) {
-      const existingEntry = await this.findExistingCard(card, deckName, notePath, noteContent);
+      await this.prefetchNotesForDeck(deckName);
+      const existingEntry = this.selectCacheEntry(
+        this.noteCaches.get(deckName)?.get(normalizeField(card.question)),
+        deckName,
+        notePath,
+        noteContent,
+        isUniqueLegacyPath
+      );
+      if (existingEntry === 'ambiguous') {
+        ambiguousLegacy = true;
+        continue;
+      }
 
       if (existingEntry) {
         try {
@@ -218,16 +237,17 @@ export class AnkiConnector {
     // Deletion is scoped by the plugin tag and the note's source tag, so it
     // applies to the shared default deck as well as to note-based decks.
     if (notePath) {
+      const expectedTags = sourceTags(notePath);
+      const allowLegacy =
+        cards.length > 0 &&
+        canUseLegacySourceTag(this.sourceTagContext(notePath, deckName, noteContent));
       const extractedQuestions = new Set(cards.map((c) => normalizeField(c.question || '')));
 
       const findNotes = async (query: string): Promise<number[]> => {
         return parseNoteIds(await this.ankiConnectRequest('findNotes', { query }));
       };
 
-      const tagsInPlay =
-        cards.length === 0
-          ? [sourceTag(notePath)]
-          : this.eligibleTags(notePath, deckName, noteContent);
+      const tagsInPlay = allowLegacy ? expectedTags : [expectedTags[0]];
       const noteIds = new Set<number>();
       for (const tag of tagsInPlay) {
         // An emptied note may have lost its `Deck::` line or had the default deck
@@ -248,7 +268,12 @@ export class AnkiConnector {
 
         for (const ni of notesInfo) {
           try {
-            if (!ni.tags?.some((tag) => tagsInPlay.includes(tag))) continue;
+            const ownership = sourceTagOwnership(ni.tags, expectedTags);
+            if (!ownership || (ownership === 'legacy' && !allowLegacy)) continue;
+            if (ownership === 'legacy' && !isUniqueLegacyPath(notePath)) {
+              ambiguousLegacy = true;
+              continue;
+            }
             const front = ni.fields?.Front?.value?.trim() ?? '';
             const back = ni.fields?.Back?.value?.trim() ?? '';
             if (front && !extractedQuestions.has(normalizeField(front))) {
@@ -265,19 +290,10 @@ export class AnkiConnector {
           }
         }
       }
+      if (ambiguousLegacy) this.reportAmbiguousLegacy?.(notePath);
     }
 
     return analysis;
-  }
-
-  private async findExistingCard(
-    card: AnkiCard,
-    deckName: string,
-    notePath?: string,
-    noteContent?: string
-  ): Promise<NoteCacheEntry | null> {
-    await this.prefetchNotesForDeck(deckName);
-    return this.selectCacheEntry(card, notePath, deckName, noteContent) ?? null;
   }
 
   async syncCards(
@@ -300,6 +316,7 @@ export class AnkiConnector {
     const deckName = this.getDeckName(notePath, noteContent);
     const totalCards = cards.length;
     let processedCards = 0;
+    let ambiguousLegacy = false;
     runOptions?.onProgress?.(processedCards, totalCards);
 
     const isCancelled = () => runOptions?.abort?.cancelled === true;
@@ -365,6 +382,14 @@ export class AnkiConnector {
           results.push({ card, status: 'skipped-identical', deckName });
         } else if (updateStatus.status === 'conflict') {
           results.push({ card, status: 'conflict', deckName, reason: 'changed in Anki' });
+        } else if (updateStatus.status === 'source-conflict') {
+          ambiguousLegacy = true;
+          results.push({
+            card,
+            status: 'skipped-existing',
+            deckName,
+            reason: 'uncertain source ownership',
+          });
         } else {
           try {
             parseNoteId(
@@ -431,6 +456,7 @@ export class AnkiConnector {
       }
     }
 
+    if (ambiguousLegacy && notePath) this.reportAmbiguousLegacy?.(notePath);
     return result;
   }
 
@@ -441,14 +467,32 @@ export class AnkiConnector {
     notePath?: string,
     noteContent?: string,
     skipConflicts = false
-  ): Promise<{ status: 'updated' | 'identical' | 'conflict' | 'missing' }> {
+  ): Promise<{ status: 'updated' | 'identical' | 'conflict' | 'source-conflict' | 'missing' }> {
     await this.prefetchNotesForDeck(deckName);
-    const cached = this.selectCacheEntry(card, notePath, deckName, noteContent);
-    const noteId = cached?.noteId;
+    const frontKey = normalizeField(card.question);
+    let cached = this.selectCacheEntry(
+      this.noteCaches.get(deckName)?.get(frontKey),
+      deckName,
+      notePath,
+      noteContent
+    );
+    if (cached === 'ambiguous') return { status: 'source-conflict' };
+    if (
+      cached &&
+      notePath &&
+      sourceTagOwnership(cached.raw.tags, sourceTags(notePath)) === 'legacy'
+    ) {
+      // The preview may be stale: a newer hashed match or another legacy
+      // candidate changes which note, if any, we can safely update.
+      const live = await this.loadDeckNotes(deckName);
+      cached = this.selectCacheEntry(live.get(frontKey), deckName, notePath, noteContent);
+      if (!cached || cached === 'ambiguous') return { status: 'source-conflict' };
+    }
 
     const targetBack = backContentOverride !== undefined ? backContentOverride : card.answer;
 
-    if (noteId && cached) {
+    if (cached && notePath) {
+      const noteId = cached.noteId;
       // Re-read this note first: an edit made in Anki while the dialog sat open
       // must still be detected, and its tag list must not be replaced from a
       // stale analysis snapshot.
@@ -456,6 +500,17 @@ export class AnkiConnector {
         await this.ankiConnectRequest('notesInfo', { notes: [noteId] })
       );
       if (!freshNote) return { status: 'missing' };
+      const tags = sourceTags(notePath);
+      const freshOwnership = sourceTagOwnership(freshNote.tags, tags);
+      const cachedOwnership = sourceTagOwnership(cached.raw.tags, tags);
+      if (
+        freshNote.noteId !== noteId ||
+        !freshOwnership ||
+        (freshOwnership === 'legacy' &&
+          (cachedOwnership !== 'legacy' || !this.isUniqueLegacyPath(notePath)))
+      ) {
+        return { status: 'source-conflict' };
+      }
       const current: NoteCacheEntry = {
         noteId: freshNote.noteId,
         fields: freshNote.fields,
@@ -533,28 +588,50 @@ export class AnkiConnector {
    * especially in one shared default deck, so ownership is decided by source tag.
    */
   private selectCacheEntry(
-    card: AnkiCard,
+    entries: readonly NoteCacheEntry[] | undefined,
+    deckName: string,
     notePath?: string,
-    deckName?: string,
-    noteContent?: string
-  ): NoteCacheEntry | undefined {
-    const entries = deckName
-      ? this.noteCaches.get(deckName)?.get(normalizeField(card.question || ''))
-      : undefined;
+    noteContent?: string,
+    isUniqueLegacyPath = (path: string) => this.isUniqueLegacyPath(path)
+  ): NoteCacheEntry | 'ambiguous' | undefined {
     if (!entries?.length) return undefined;
 
     // Without a source note there is no ownership to match, so never claim a
     // note that may belong to another source.
     if (!notePath) return undefined;
 
-    const [hashedTag, legacyTag] = sourceTags(notePath);
-    const exact = entries.find((entry) => entry.raw.tags?.includes(hashedTag));
+    const tags = sourceTags(notePath);
+    const exact = entries.find((entry) => sourceTagOwnership(entry.raw.tags, tags) === 'exact');
     if (exact) return exact;
-    if (canUseLegacySourceTag(this.sourceTagContext(notePath, deckName ?? '', noteContent))) {
-      const legacy = entries.find((entry) => entry.raw.tags?.includes(legacyTag));
-      if (legacy) return legacy;
+    if (!canUseLegacySourceTag(this.sourceTagContext(notePath, deckName, noteContent))) return;
+    const legacy = entries.filter((entry) => sourceTagOwnership(entry.raw.tags, tags) === 'legacy');
+    if (legacy.length === 0) return;
+    return legacy.length === 1 && isUniqueLegacyPath(notePath) ? legacy[0] : 'ambiguous';
+  }
+
+  /** The legacy normalization can collapse distinct paths without truncating. */
+  private isUniqueLegacyPath(notePath: string, currentPath = notePath): boolean {
+    const expectedTag = legacySourceTag(notePath).toLowerCase();
+    if (this.settings.unresolvedLegacyTags.includes(expectedTag)) return false;
+    if (
+      this.settings.pendingTagMigrations.some(
+        ({ fromPath }) =>
+          fromPath !== notePath && legacySourceTag(fromPath).toLowerCase() === expectedTag
+      )
+    ) {
+      return false;
     }
-    return undefined;
+    // Do not use current deck overrides to disambiguate: they can have
+    // changed since these legacy notes were last synced.
+    let currentPathExists = false;
+    for (const file of this.app.vault.getMarkdownFiles()) {
+      if (file.path === currentPath) {
+        currentPathExists = true;
+      } else if (legacySourceTag(file.path).toLowerCase() === expectedTag) {
+        return false;
+      }
+    }
+    return currentPathExists;
   }
 
   /**
@@ -570,9 +647,13 @@ export class AnkiConnector {
     const currentTags = cached.raw.tags ?? [];
     const noteSourceTag = notePath ? sourceTag(notePath) : undefined;
     const withoutSyncTag = currentTags.filter((tag) => !tag.startsWith(SYNC_HASH_TAG_PREFIX));
-    const tags = [
-      ...new Set([...withoutSyncTag, ...(noteSourceTag ? [noteSourceTag] : []), syncTag]),
-    ];
+    if (
+      noteSourceTag &&
+      !withoutSyncTag.some((tag) => tag.toLowerCase() === noteSourceTag.toLowerCase())
+    ) {
+      withoutSyncTag.push(noteSourceTag);
+    }
+    const tags = [...new Set([...withoutSyncTag, syncTag])];
     if (tags.length === currentTags.length && tags.every((tag, i) => tag === currentTags[i])) {
       return;
     }
@@ -638,7 +719,10 @@ export class AnkiConnector {
 
     // Trusted hashed notes are migrated before the legacy attempt, so a legacy
     // problem never leaves the note's current cards behind.
-    const ownedNotes = notesInfo.filter((note) => ownedIds.has(note.noteId));
+    const expectedTags = sourceTags(fromPath);
+    const ownedNotes = notesInfo.filter(
+      (note) => ownedIds.has(note.noteId) && sourceTagOwnership(note.tags, expectedTags) === 'exact'
+    );
     let migrated = await this.applySourceTagMigration(ownedNotes, migrationOptions);
 
     const legacyCandidates = this.legacyOwnershipCandidates(
@@ -648,6 +732,12 @@ export class AnkiConnector {
       legacyOldTag
     );
     if (legacyCandidates.length === 0) return { migrated, unresolvedLegacy: false };
+    if (
+      legacyCandidates.some((note) => sourceTagOwnership(note.tags, expectedTags) === 'legacy') &&
+      !this.isUniqueLegacyPath(fromPath, toPath)
+    ) {
+      return { migrated, unresolvedLegacy: true };
+    }
 
     const questions = this.noteQuestionKeys(toContent);
     const frontMatches = this.legacyFrontMatches(legacyCandidates, questions);
@@ -684,12 +774,15 @@ export class AnkiConnector {
   ): AnkiNoteInfo[] {
     const ids = new Set(legacyIds);
     return notes.filter((note) => {
-      if (!ids.has(note.noteId) || !note.tags?.includes(legacyOldTag)) return false;
+      if (
+        !ids.has(note.noteId) ||
+        !note.tags?.some((tag) => tag.toLowerCase() === legacyOldTag.toLowerCase())
+      ) {
+        return false;
+      }
       // A note with a source tag of its own belongs to a different note, even
       // when it also carries this legacy tag.
-      return !note.tags?.some(
-        (tag) => tag.startsWith('source:') && tag !== hashedOldTag && tag !== legacyOldTag
-      );
+      return sourceTagOwnership(note.tags, [hashedOldTag, legacyOldTag]) !== undefined;
     });
   }
 
@@ -735,6 +828,7 @@ export class AnkiConnector {
   ): Promise<number> {
     if (notes.length === 0) return 0;
     const cardsByNote = await this.fetchCardsByNote(notes);
+    const removeTags = new Set(options.removeTags.map((tag) => tag.toLowerCase()));
 
     for (const note of notes) {
       const noteId = note.noteId;
@@ -760,8 +854,10 @@ export class AnkiConnector {
         }
       }
 
-      const tags = (note.tags ?? []).filter((tag) => !options.removeTags.includes(tag));
-      if (!tags.includes(options.toTag)) tags.push(options.toTag);
+      const tags = (note.tags ?? []).filter((tag) => !removeTags.has(tag.toLowerCase()));
+      if (!tags.some((tag) => tag.toLowerCase() === options.toTag.toLowerCase())) {
+        tags.push(options.toTag);
+      }
       parseNullResult(
         await this.ankiConnectRequest('updateNoteTags', {
           note: noteId,
@@ -811,11 +907,23 @@ export class AnkiConnector {
    */
   async hasNotesForSourceTag(notePath: string, noteContent?: string): Promise<boolean> {
     const deckName = this.getDeckName(notePath, noteContent);
-    const tagsInPlay = new Set(this.eligibleTags(notePath, deckName, noteContent));
-    for (const tag of tagsInPlay) {
-      const noteIds = await this.findPluginNotes(`tag:${PLUGIN_TAG} tag:${tag}`);
-      if (noteIds.length > 0) return true;
+    const tags = sourceTags(notePath);
+    const [hashed, legacy] = tags;
+    const exactIds = await this.findPluginNotes(`tag:${PLUGIN_TAG} tag:${hashed}`);
+    if (exactIds.length > 0) {
+      const exact = parseNotesInfo(await this.ankiConnectRequest('notesInfo', { notes: exactIds }));
+      if (exact.some((note) => sourceTagOwnership(note.tags, tags) === 'exact')) return true;
     }
+    if (!canUseLegacySourceTag(this.sourceTagContext(notePath, deckName, noteContent)))
+      return false;
+    const legacyIds = await this.findPluginNotes(
+      `deck:"${deckName}" tag:${PLUGIN_TAG} tag:${legacy}`
+    );
+    if (legacyIds.length === 0) return false;
+    const notes = parseNotesInfo(await this.ankiConnectRequest('notesInfo', { notes: legacyIds }));
+    if (!notes.some((note) => sourceTagOwnership(note.tags, tags) === 'legacy')) return false;
+    if (this.isUniqueLegacyPath(notePath)) return true;
+    this.reportAmbiguousLegacy?.(notePath);
     return false;
   }
 
@@ -908,14 +1016,15 @@ export class AnkiConnector {
 
   private async prefetchNotesForDeck(deckName: string): Promise<void> {
     if (this.noteCaches.has(deckName)) return;
+    this.noteCaches.set(deckName, await this.loadDeckNotes(deckName));
+  }
+
+  private async loadDeckNotes(deckName: string): Promise<Map<string, NoteCacheEntry[]>> {
     const byFront = new Map<string, NoteCacheEntry[]>();
     const query = `deck:"${deckName}" tag:${PLUGIN_TAG}`;
     const noteIds = parseNoteIds(await this.ankiConnectRequest('findNotes', { query }));
 
-    if (noteIds.length === 0) {
-      this.noteCaches.set(deckName, byFront);
-      return;
-    }
+    if (noteIds.length === 0) return byFront;
 
     const notesInfo = parseNotesInfo(
       await this.ankiConnectRequest('notesInfo', { notes: noteIds })
@@ -939,7 +1048,7 @@ export class AnkiConnector {
         console.warn('PandaZap: error caching note', e);
       }
     }
-    this.noteCaches.set(deckName, byFront);
+    return byFront;
   }
 
   private getDeckName(notePath?: string, noteContent?: string): string {

@@ -1035,7 +1035,8 @@ describe('sync on save', () => {
 
   it('accepts notes carrying only the trusted legacy source tag', async () => {
     const settings: PandaZapSettings = { ...DEFAULT_SETTINGS, useNoteBased: true };
-    const connector = new AnkiConnector(settings, {} as never);
+    const harness = await createHarness({ 'note.md': 'Q: Q\nA: A' });
+    const connector = new AnkiConnector(settings, harness.plugin.app);
     const legacyTag = legacySourceTag('note.md');
     installFakeAnki(requestUrl, {
       notes: [

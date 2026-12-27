@@ -23,6 +23,7 @@ import {
   describeSyncResultNotice,
 } from './sync/types';
 import { extractQACardsFromText } from './sync/extractionUtils';
+import { legacySourceTag } from './sync/sourceTags';
 import {
   ANKI_CONNECT_VERSION,
   SYNC_ON_SAVE_DEBOUNCE_MS,
@@ -42,7 +43,11 @@ function hasSelectedFiles(view: unknown): view is FileExplorerSelection {
 
 export default class PandaZapPlugin extends Plugin {
   settings: PandaZapSettings = { ...DEFAULT_SETTINGS, pendingTagMigrations: [] };
-  private ankiConnector: AnkiConnector = new AnkiConnector(this.settings, this.app);
+  private ankiConnector: AnkiConnector = new AnkiConnector(this.settings, this.app, (notePath) => {
+    new Notice(
+      `Panda Zap left Anki cards untouched because their source could not be verified: "${notePath}".`
+    );
+  });
   private cardExtractor: CardExtractor = new CardExtractor();
   private settingsSaveQueue: Promise<void> = Promise.resolve();
   private tagMigrationQueue: Promise<void> = Promise.resolve();
@@ -798,7 +803,12 @@ export default class PandaZapPlugin extends Plugin {
 
       if (result.unresolvedLegacy) {
         // Older legacy cards could not be proven to belong to this note. They
-        // stay in Anki as possible orphans, but that must not block the note.
+        // stay in Anki as possible orphans. Remember the unresolved tag so a
+        // sibling can't claim those cards now that the old path is gone.
+        this.settings.unresolvedLegacyTags = [
+          ...this.settings.unresolvedLegacyTags,
+          legacySourceTag(migration.fromPath).toLowerCase(),
+        ];
         new Notice(describeOrphanedLegacy(migration.toPath));
       }
 
@@ -806,7 +816,9 @@ export default class PandaZapPlugin extends Plugin {
         (entry) => entry.fromPath !== migration.fromPath || entry.toPath !== migration.toPath
       );
       try {
-        await this.saveSettings();
+        const save = this.saveSettings();
+        this.ankiConnector.updateSettings(this.settings);
+        await save;
       } catch (error: unknown) {
         // The tags already moved in Anki; a failed save only means the entry is
         // retried after a reload, where it finds nothing left to migrate.

@@ -2,6 +2,9 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+- Fixed: syncing notes with colliding legacy source tags no longer updates or offers to delete another note's Anki cards. Cards whose ownership cannot be established are left alone with a warning.
+
 ## [1.3.1] - 2026-12-20
 - Updated development dependencies to their latest compatible releases.
 - Security advisories for Vite and minimatch no longer affect the dependency tree.
