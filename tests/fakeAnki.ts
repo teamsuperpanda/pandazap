@@ -1,3 +1,5 @@
+import { createHash } from 'crypto';
+
 /**
  * Stateful stand-in for AnkiConnect, shared by the rename and media tests. It
  * answers the actions those flows use and keeps notes, cards and media in
@@ -24,6 +26,8 @@ export interface FakeAnkiState {
   notes: FakeNote[];
   cards: FakeCard[];
   media: string[];
+  /** Base64 contents of media files written or seeded by a test. */
+  mediaContents: Map<string, string>;
   /** Names returned by deckNames and modelNames, for the settings pickers. */
   decks: string[];
   models: string[];
@@ -31,6 +35,8 @@ export interface FakeAnkiState {
   failActions: Set<string>;
   /** Fails findNotes whose query matches, to poison a single migration. */
   failFindNotes?: (query: string) => boolean;
+  /** Simulates changes made in Anki while a media upload is in flight. */
+  onStoreMediaFile?: () => void;
   requests: Array<{ action: string; params?: Record<string, unknown> }>;
 }
 
@@ -86,6 +92,7 @@ export function installFakeAnki(
     notes: initial.notes ?? [],
     cards: initial.cards ?? [],
     media: initial.media ?? [],
+    mediaContents: new Map(),
     decks: initial.decks ?? ['Default'],
     models: initial.models ?? ['Basic'],
     failActions: new Set(),
@@ -171,6 +178,29 @@ export function installFakeAnki(
           .replace(/\*/g, '.*');
         const matcher = new RegExp(`^${pattern}$`);
         return ok(state.media.filter((name) => matcher.test(name)));
+      }
+      case 'storeMediaFile': {
+        const filename = stringParam(request.params, 'filename');
+        const data = stringParam(request.params, 'data');
+        const deleteExisting = request.params?.deleteExisting !== false;
+        let actual = filename;
+        if (state.media.includes(filename) && !deleteExisting) {
+          const existing = state.mediaContents.get(filename);
+          if (existing !== data) {
+            // Anki appends a hash of the new bytes instead of replacing the file.
+            const dot = filename.lastIndexOf('.');
+            const stem = dot > 0 ? filename.slice(0, dot) : filename;
+            const extension = dot > 0 ? filename.slice(dot) : '';
+            const sha1 = createHash('sha1').update(Buffer.from(data, 'base64')).digest('hex');
+            actual = `${stem}-${sha1}${extension}`;
+          }
+        } else if (deleteExisting && !state.media.includes(filename)) {
+          state.media.push(filename);
+        }
+        if (!state.media.includes(actual)) state.media.push(actual);
+        state.mediaContents.set(actual, data);
+        state.onStoreMediaFile?.();
+        return ok(actual);
       }
       case 'deleteMediaFile': {
         const filename = stringParam(request.params, 'filename');

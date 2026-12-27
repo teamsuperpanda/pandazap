@@ -3,6 +3,8 @@
 All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
+- Fixed: syncing a replacement image no longer changes the image on an Anki card skipped because it was edited in Anki.
+- Fixed: image uploads no longer overwrite a same-named media file edited in Anki, and a card edited or removed during an upload is reported as a conflict.
 - Fixed: turning off sync on save stops pending runs without showing a new sync status.
 - Fixed: deleting a note during a silent sync clears its status without clearing another note's status.
 - Fixed: unfinished Markdown image links no longer freeze card extraction.

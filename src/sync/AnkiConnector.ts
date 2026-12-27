@@ -1,4 +1,4 @@
-import { App, TFile } from 'obsidian';
+import { App } from 'obsidian';
 import {
   AnkiCard,
   PandaZapSettings,
@@ -12,6 +12,7 @@ import {
   SyncResult,
   SyncRunOptions,
   SourceTagMigrationResult,
+  PreparedMedia,
   describeConnection,
 } from './types';
 import {
@@ -47,14 +48,46 @@ import { parseNoteHeader } from './noteHeader';
 import { fieldsMatch, normalizeField, normalizeHtmlField } from './fieldComparison';
 import { stableHash } from './hashUtils';
 import { AnkiConnectClient, isNetworkError, isTimeoutError } from './AnkiConnectClient';
-import {
-  resolveImageSource,
-  readImageFileToBase64,
-  downloadImageToBase64,
-  extractMediaFilenames,
-  getStoredMediaFilename,
-  getStoredMediaFilenameForSource,
-} from './imageUtils';
+import { extractMediaFilenames, prepareImageMedia } from './imageUtils';
+
+function appendImage(answer: string, filename: string): string {
+  const image = `<img src="${filename}">`;
+  return answer ? `${answer}<br>${image}` : image;
+}
+
+function splitMediaFilename(filename: string): { stem: string; extension: string } {
+  const dot = filename.lastIndexOf('.');
+  if (dot <= 0) return { stem: filename, extension: '' };
+  return { stem: filename.slice(0, dot), extension: filename.slice(dot) };
+}
+
+/**
+ * True when a media reference names the file a prepared image resolved to.
+ * Anki keeps a name when the existing file holds the same bytes and appends a
+ * hash suffix when it does not, so the returned name can be the requested one
+ * or a collision variant of it.
+ */
+function mediaFilenameMatches(expected: string, actual: string): boolean {
+  if (actual === expected) return true;
+  const expectedParts = splitMediaFilename(expected);
+  const actualParts = splitMediaFilename(actual);
+  if (expectedParts.extension.toLowerCase() !== actualParts.extension.toLowerCase()) {
+    return false;
+  }
+  const expectedStem = expectedParts.stem.toLowerCase();
+  const actualStem = actualParts.stem.toLowerCase();
+  if (!actualStem.startsWith(expectedStem)) return false;
+  const suffix = actualStem.slice(expectedStem.length);
+  return suffix === '' || suffix.startsWith('-') || suffix.startsWith('_');
+}
+
+/** Visible fields of a note, for detecting an edit during a media upload. */
+function noteFieldSnapshot(note: NoteCacheEntry | null): string | null {
+  if (!note) return null;
+  return `${normalizeHtmlField(note.fields.Front?.value ?? '')}\0${normalizeHtmlField(
+    note.fields.Back?.value ?? ''
+  )}`;
+}
 
 export class AnkiConnector {
   private settings: PandaZapSettings;
@@ -166,26 +199,23 @@ export class AnkiConnector {
           const ni = existingEntry.raw;
           const front = (ni?.fields?.Front?.value ?? '').trim();
           const back = (ni?.fields?.Back?.value ?? '').trim();
-          const qTrim = (card.question || '').trim();
-
           let match = false;
-
-          if (fieldsMatch(front, qTrim)) {
-            if (card.image) {
-              const storedFilename = notePath
-                ? getStoredMediaFilename(this.app, card.image, notePath)
-                : null;
-              const expectedBack = storedFilename
-                ? card.answer
-                  ? `${card.answer}<br><img src="${storedFilename}">`
-                  : `<img src="${storedFilename}">`
-                : card.answer;
-              match = Boolean(storedFilename) && fieldsMatch(back, expectedBack || '');
-            } else {
-              const aTrim = (card.answer || '').trim();
-              if (fieldsMatch(back, aTrim)) {
-                match = true;
+          if (fieldsMatch(front, card.question)) {
+            if (card.image && notePath) {
+              try {
+                const media = await prepareImageMedia(this.app, card.image, notePath);
+                match = this.backMatchesMedia(
+                  back,
+                  card.answer,
+                  appendImage(card.answer, media.filename),
+                  media.filename
+                );
+              } catch {
+                // An unreadable image cannot establish a match. A sync can
+                // still report its error per card rather than blocking preview.
               }
+            } else if (!card.image) {
+              match = fieldsMatch(back, card.answer);
             }
           }
 
@@ -328,16 +358,44 @@ export class AnkiConnector {
           continue;
         }
 
-        let finalBack = card.answer;
+        let media: PreparedMedia | undefined;
+        let imageError: string | undefined;
         if (card.image && notePath) {
           try {
-            const storedFilename = await this.uploadImageToAnki(card.image, notePath);
-            if (storedFilename) {
-              if (finalBack) {
-                finalBack += `<br><img src="${storedFilename}">`;
-              } else {
-                finalBack = `<img src="${storedFilename}">`;
-              }
+            media = await prepareImageMedia(this.app, card.image, notePath);
+          } catch (e: unknown) {
+            imageError = e instanceof Error ? e.message : 'Unknown error';
+          }
+        }
+
+        let finalBack = media ? appendImage(card.answer, media.filename) : card.answer;
+        let current = await this.findFreshExistingCard(card, deckName, notePath, noteContent);
+        let comparison = this.compareExistingCard(
+          current,
+          card,
+          imageError === undefined ? finalBack : undefined,
+          skipConflicts,
+          imageError === undefined ? media?.filename : undefined
+        );
+        const beforeUpload = noteFieldSnapshot(current);
+
+        if (comparison.protectedEdit && !comparison.identical) {
+          results.push({ card, status: 'conflict', deckName, reason: 'changed in Anki' });
+          continue;
+        }
+        if (imageError !== undefined) {
+          results.push({ card, status: 'image-failed', reason: imageError });
+          continue;
+        }
+        let uploaded = false;
+        if (media && !comparison.protectedEdit) {
+          try {
+            // An identical note does not need a media write unless its file
+            // went missing. Keep the existing ability to restore that file.
+            const mediaInUse = this.mediaFilenameInUse(current, media.filename);
+            if (!comparison.identical || !(await this.hasMediaFile(mediaInUse))) {
+              finalBack = appendImage(card.answer, await this.uploadImageToAnki(media));
+              uploaded = true;
             }
           } catch (e: unknown) {
             const msg = e instanceof Error ? e.message : 'Unknown error';
@@ -346,21 +404,44 @@ export class AnkiConnector {
           }
         }
 
-        const updateStatus = await this.updateExistingCard(
-          card,
-          deckName,
-          finalBack,
-          notePath,
-          noteContent,
-          skipConflicts
-        );
+        if (uploaded && current) {
+          // A user could edit or delete the card while the upload was in
+          // flight. The new file does not replace its existing media; leave the
+          // note untouched and let normal orphan cleanup handle unused uploads.
+          const reread = await this.readExistingCard(current.noteId);
+          if (!reread) {
+            results.push({ card, status: 'conflict', deckName, reason: 'changed in Anki' });
+            continue;
+          }
+          current = reread;
+          comparison = this.compareExistingCard(
+            current,
+            card,
+            finalBack,
+            skipConflicts,
+            undefined,
+            beforeUpload !== noteFieldSnapshot(reread)
+          );
+          if (comparison.protectedEdit && !comparison.identical) {
+            results.push({ card, status: 'conflict', deckName, reason: 'changed in Anki' });
+            continue;
+          }
+        }
 
-        if (updateStatus.status === 'updated') {
-          results.push({ card, status: 'updated', deckName });
-        } else if (updateStatus.status === 'identical') {
-          results.push({ card, status: 'skipped-identical', deckName });
-        } else if (updateStatus.status === 'conflict') {
-          results.push({ card, status: 'conflict', deckName, reason: 'changed in Anki' });
+        if (current) {
+          if (comparison.identical) {
+            // Record the fingerprint without rewriting fields that already match.
+            await this.ensureNoteTags(
+              current.noteId,
+              current,
+              notePath,
+              this.syncTagFor(comparison.front, comparison.back)
+            );
+            results.push({ card, status: 'skipped-identical', deckName });
+          } else {
+            await this.updateExistingCard(current, card, finalBack, notePath);
+            results.push({ card, status: 'updated', deckName });
+          }
         } else {
           try {
             parseNoteId(
@@ -430,77 +511,94 @@ export class AnkiConnector {
     return result;
   }
 
-  private async updateExistingCard(
+  private async findFreshExistingCard(
     card: AnkiCard,
     deckName: string,
-    backContentOverride?: string,
     notePath?: string,
-    noteContent?: string,
-    skipConflicts = false
-  ): Promise<{ status: 'updated' | 'identical' | 'conflict' | 'missing' }> {
-    await this.prefetchNotesForDeck(deckName);
-    const cached = this.selectCacheEntry(card, notePath, deckName, noteContent);
-    const noteId = cached?.noteId;
+    noteContent?: string
+  ): Promise<NoteCacheEntry | null> {
+    const cached = await this.findExistingCard(card, deckName, notePath, noteContent);
+    // Refresh after reading the image but before any media or note writes.
+    // The preview may still be holding fields and tags from before an Anki edit.
+    return cached ? this.readExistingCard(cached.noteId) : null;
+  }
 
-    const targetBack = backContentOverride !== undefined ? backContentOverride : card.answer;
+  private async readExistingCard(noteId: number): Promise<NoteCacheEntry | null> {
+    const [fresh] = parseNotesInfo(await this.ankiConnectRequest('notesInfo', { notes: [noteId] }));
+    return fresh ? { noteId: fresh.noteId, fields: fresh.fields, raw: fresh } : null;
+  }
 
-    if (noteId && cached) {
-      // Re-read this note first: an edit made in Anki while the dialog sat open
-      // must still be detected, and its tag list must not be replaced from a
-      // stale analysis snapshot.
-      const [freshNote] = parseNotesInfo(
-        await this.ankiConnectRequest('notesInfo', { notes: [noteId] })
-      );
-      if (!freshNote) return { status: 'missing' };
-      const current: NoteCacheEntry = {
-        noteId: freshNote.noteId,
-        fields: freshNote.fields,
-        raw: freshNote,
-      };
+  private compareExistingCard(
+    current: NoteCacheEntry | null,
+    card: AnkiCard,
+    expectedBack: string | undefined,
+    skipConflicts: boolean,
+    expectedMediaFilename?: string,
+    changedDuringUpload: boolean = false
+  ) {
+    const front = (current?.fields.Front?.value ?? '').trim();
+    const back = (current?.fields.Back?.value ?? '').trim();
+    return {
+      front,
+      back,
+      identical:
+        !!current &&
+        expectedBack !== undefined &&
+        fieldsMatch(front, card.question) &&
+        this.backMatchesMedia(back, card.answer, expectedBack, expectedMediaFilename),
+      protectedEdit:
+        !!current &&
+        (skipConflicts || !this.settings.overwriteAnkiEdits) &&
+        (changedDuringUpload || this.isExternallyEdited(current, front, back)),
+    };
+  }
 
-      const front = (current.fields.Front?.value ?? '').trim();
-      const back = (current.fields.Back?.value ?? '').trim();
-      const qTrim = (card.question || '').trim();
-      const aTrim = (targetBack || '').trim();
+  /** True when a back field equals the expected one, allowing Anki's renamed media variant. */
+  private backMatchesMedia(
+    actualBack: string,
+    answer: string,
+    expectedBack: string,
+    expectedMediaFilename?: string
+  ): boolean {
+    if (fieldsMatch(actualBack, expectedBack)) return true;
+    if (!expectedMediaFilename) return false;
+    return extractMediaFilenames(actualBack).some(
+      (name) =>
+        mediaFilenameMatches(expectedMediaFilename, name) &&
+        fieldsMatch(actualBack, appendImage(answer, name))
+    );
+  }
 
-      if (fieldsMatch(front, qTrim) && fieldsMatch(back, aTrim)) {
-        // The note already holds this content. Record the fingerprint so the
-        // next edit made in Anki can be detected, without rewriting the fields.
-        await this.ensureNoteTags(noteId, current, notePath, this.syncTagFor(front, back));
-        return { status: 'identical' };
-      }
+  /** The filename a current card actually references when it is a variant of the prepared one. */
+  private mediaFilenameInUse(current: NoteCacheEntry | null, expected: string): string {
+    if (!current) return expected;
+    const back = current.fields.Back?.value ?? '';
+    return (
+      extractMediaFilenames(back).find((name) => mediaFilenameMatches(expected, name)) ?? expected
+    );
+  }
 
-      // The stored fingerprint records the Front and Back the plugin last
-      // pushed. A different one means the note was edited directly in Anki.
-      if (this.isExternallyEdited(current, front, back)) {
-        if (skipConflicts || !this.settings.overwriteAnkiEdits) {
-          // Skip the card and leave the note, its fields and its tag untouched.
-          return { status: 'conflict' };
-        }
-      }
-
-      parseNullResult(
-        await this.ankiConnectRequest('updateNoteFields', {
-          note: {
-            id: noteId,
-            fields: {
-              Front: card.question,
-              Back: targetBack,
-            },
-          },
-        }),
-        'note update result'
-      );
-      await this.ensureNoteTags(
-        noteId,
-        current,
-        notePath,
-        this.syncTagFor(card.question, targetBack)
-      );
-      return { status: 'updated' };
-    }
-
-    return { status: 'missing' };
+  private async updateExistingCard(
+    current: NoteCacheEntry,
+    card: AnkiCard,
+    back: string,
+    notePath?: string
+  ): Promise<void> {
+    parseNullResult(
+      await this.ankiConnectRequest('updateNoteFields', {
+        note: {
+          id: current.noteId,
+          fields: { Front: card.question, Back: back },
+        },
+      }),
+      'note update result'
+    );
+    await this.ensureNoteTags(
+      current.noteId,
+      current,
+      notePath,
+      this.syncTagFor(card.question, back)
+    );
   }
 
   /** Fingerprint tag recording the Front and Back the plugin last pushed. */
@@ -883,28 +981,24 @@ export class AnkiConnector {
     return deleted;
   }
 
-  private async uploadImageToAnki(imagePath: string, notePath: string): Promise<string | null> {
-    const source = resolveImageSource(this.app, imagePath, notePath);
-    if (!source) throw new Error(`Could not resolve image path: ${imagePath}`);
+  private async hasMediaFile(filename: string): Promise<boolean> {
+    const names = parseStringArray(
+      await this.ankiConnectRequest('getMediaFilesNames', { pattern: filename }),
+      'media file names'
+    );
+    return names.includes(filename);
+  }
 
-    let base64: string;
-    if (typeof source === 'string') {
-      base64 = await downloadImageToBase64(source);
-    } else if (source instanceof TFile) {
-      base64 = await readImageFileToBase64(this.app, source);
-    } else {
-      return null;
-    }
-
-    const safeFilename = getStoredMediaFilenameForSource(source, notePath);
-
-    const result = parseMediaName(
+  private async uploadImageToAnki(media: PreparedMedia): Promise<string> {
+    // Never replace an existing file: Anki keeps an identical one and gives a
+    // file edited in Anki a separate name, which the response reports back.
+    return parseMediaName(
       await this.ankiConnectRequest('storeMediaFile', {
-        filename: safeFilename,
-        data: base64,
+        filename: media.filename,
+        data: media.data,
+        deleteExisting: false,
       })
     );
-    return result;
   }
 
   private async prefetchNotesForDeck(deckName: string): Promise<void> {

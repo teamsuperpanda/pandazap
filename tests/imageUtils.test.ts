@@ -1,16 +1,17 @@
 import { describe, it, expect, vi } from 'vitest';
 
-const { requestUrl, arrayBufferToBase64 } = vi.hoisted(() => ({
+const { requestUrl, arrayBufferToBase64, TFileMock } = vi.hoisted(() => ({
   requestUrl: vi.fn(),
   arrayBufferToBase64: (buffer: ArrayBuffer) => Buffer.from(buffer).toString('base64'),
+  TFileMock: class {},
 }));
-vi.mock('obsidian', () => ({ requestUrl, arrayBufferToBase64 }));
+vi.mock('obsidian', () => ({ requestUrl, arrayBufferToBase64, TFile: TFileMock }));
 
 import {
   downloadImageToBase64,
   sanitizeMediaFilename,
   getImageFilename,
-  getStoredMediaFilename,
+  prepareImageMedia,
   readImageFileToBase64,
   resolveImageSource,
 } from '../src/sync/imageUtils';
@@ -18,36 +19,39 @@ import { IMAGE_DOWNLOAD_TIMEOUT_MS } from '../src/constants';
 import type { App, TFile } from 'obsidian';
 
 describe('sanitizeMediaFilename', () => {
+  const data = 'aW1hZ2U=';
+  const source = 'assets/img.png';
+
   it('prepends pandazap prefix with hash', () => {
-    const result = sanitizeMediaFilename('image.png', 'path/to/note.md');
-    expect(result).toMatch(/^pandazap_[a-z0-9]+_image\.png$/);
+    const result = sanitizeMediaFilename('image.png', 'path/to/note.md', source, data);
+    expect(result).toMatch(/^pandazap_v2_[a-f0-9]{32}_image\.png$/);
   });
 
   it('preserves extension', () => {
-    const result = sanitizeMediaFilename('photo.jpg', 'note.md');
+    const result = sanitizeMediaFilename('photo.jpg', 'note.md', source, data);
     expect(result).toMatch(/\.jpg$/);
   });
 
   it('generates same result for same inputs', () => {
-    const a = sanitizeMediaFilename('img.png', 'same/path.md');
-    const b = sanitizeMediaFilename('img.png', 'same/path.md');
+    const a = sanitizeMediaFilename('img.png', 'same/path.md', source, data);
+    const b = sanitizeMediaFilename('img.png', 'same/path.md', source, data);
     expect(a).toBe(b);
   });
 
   it('generates different results for different source paths', () => {
-    const a = sanitizeMediaFilename('img.png', 'note1.md');
-    const b = sanitizeMediaFilename('img.png', 'note2.md');
+    const a = sanitizeMediaFilename('img.png', 'note1.md', source, data);
+    const b = sanitizeMediaFilename('img.png', 'note2.md', source, data);
     expect(a).not.toBe(b);
   });
 
   it('generates different results for same-named images from different source paths', () => {
-    const a = sanitizeMediaFilename('img.png', 'note.md', 'assets/one/img.png');
-    const b = sanitizeMediaFilename('img.png', 'note.md', 'assets/two/img.png');
+    const a = sanitizeMediaFilename('img.png', 'note.md', 'assets/one/img.png', data);
+    const b = sanitizeMediaFilename('img.png', 'note.md', 'assets/two/img.png', data);
     expect(a).not.toBe(b);
   });
 
   it('replaces unsafe characters with underscores', () => {
-    const result = sanitizeMediaFilename('my image file!.png', 'note.md');
+    const result = sanitizeMediaFilename('my image file!.png', 'note.md', source, data);
     expect(result).not.toContain(' ');
     expect(result).not.toContain('!');
     expect(result).toMatch(/\.png$/);
@@ -55,18 +59,18 @@ describe('sanitizeMediaFilename', () => {
 });
 
 describe('image source handling', () => {
-  const localImage = {
+  const localImage = Object.assign(new TFileMock(), {
     name: 'image.png',
     path: 'assets/one/image.png',
     stat: { size: 123 },
-  } as TFile;
+  }) as TFile;
   const getFirstLinkpathDest = vi.fn(() => localImage);
   const app = {
     metadataCache: {
       getFirstLinkpathDest,
     },
     vault: {
-      readBinary: vi.fn(),
+      readBinary: vi.fn(async () => new TextEncoder().encode('same data').buffer),
     },
   } as unknown as App;
 
@@ -76,20 +80,22 @@ describe('image source handling', () => {
     expect(getFirstLinkpathDest).not.toHaveBeenCalled();
   });
 
-  it('uses the resolved full source path in the stored filename', () => {
-    const first = getStoredMediaFilename(app, 'image.png', 'note.md');
+  it('uses the resolved full source path in the stored filename', async () => {
+    const first = await prepareImageMedia(app, 'image.png', 'note.md');
     const secondApp = {
       ...app,
       metadataCache: {
-        getFirstLinkpathDest: vi.fn(() => ({
-          ...localImage,
-          path: 'assets/two/image.png',
-        })),
+        getFirstLinkpathDest: vi.fn(() =>
+          Object.assign(new TFileMock(), {
+            ...localImage,
+            path: 'assets/two/image.png',
+          })
+        ),
       },
     } as unknown as App;
-    const second = getStoredMediaFilename(secondApp, 'image.png', 'note.md');
+    const second = await prepareImageMedia(secondApp, 'image.png', 'note.md');
 
-    expect(first).not.toBe(second);
+    expect(first.filename).not.toBe(second.filename);
   });
 
   it('rejects oversized local images before reading the file', async () => {
