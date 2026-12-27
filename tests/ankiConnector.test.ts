@@ -9,6 +9,7 @@ vi.mock('obsidian', () => ({
 }));
 
 import { AnkiConnector } from '../src/sync/AnkiConnector';
+import { pluginNoteQuery } from '../src/sync/ankiSearch';
 import { legacySourceTag, sourceTag } from '../src/sync/sourceTags';
 import { getStoredMediaFilename } from '../src/sync/imageUtils';
 import {
@@ -50,7 +51,7 @@ function queryOf(request: { params?: Record<string, unknown> }): string {
 
 function deckLookups(deckName: string) {
   return requests('findNotes').filter(
-    (request) => request.params?.query === `deck:"${deckName}" tag:panda-zap`
+    (request) => request.params?.query === pluginNoteQuery({ deckName })
   );
 }
 
@@ -244,7 +245,9 @@ describe('AnkiConnector', () => {
       const request = parseRequest(options.body);
       if (request.action === 'version') return response(6);
       if (request.action === 'findNotes') {
-        return response(queryOf(request).includes(`tag:${mineSourceTag}`) ? [] : [11, 22]);
+        return response(
+          queryOf(request).endsWith(pluginNoteQuery({ sourceTag: mineSourceTag })) ? [] : [11, 22]
+        );
       }
       if (request.action === 'notesInfo') {
         return response([
@@ -384,7 +387,7 @@ describe('AnkiConnector', () => {
       };
       if (body.action === 'version') return response(6);
       if (body.action === 'findNotes') {
-        expect(body.params?.query).not.toContain(`tag:${legacyTag}`);
+        expect(queryOf(body).endsWith(pluginNoteQuery({ sourceTag: legacyTag }))).toBe(false);
         // The broad deck cache can see the sibling note, but source-specific
         // deletion lookup must not claim it.
         return response(
@@ -422,7 +425,9 @@ describe('AnkiConnector', () => {
       if (body.action === 'version') return response(6);
       if (body.action === 'createDeck') return response(1);
       if (body.action === 'findNotes') {
-        return response(body.params?.query?.includes(`tag:${hashedTag}`) ? [] : [42]);
+        return response(
+          queryOf(body).endsWith(pluginNoteQuery({ sourceTag: hashedTag })) ? [] : [42]
+        );
       }
       if (body.action === 'notesInfo') return response([note(42, 'Q', 'A', [legacyTag])]);
       if (body.action === 'updateNoteTags') {
@@ -490,7 +495,7 @@ describe('AnkiConnector', () => {
       if (request.action === 'version') return response(6);
       if (request.action === 'findNotes') {
         const query = queryOf(request);
-        return response(query.includes(`tag:${mineTag}`) ? [11] : [11, 22]);
+        return response(query.endsWith(pluginNoteQuery({ sourceTag: mineTag })) ? [11] : [11, 22]);
       }
       if (request.action === 'notesInfo') {
         return response([
@@ -508,12 +513,71 @@ describe('AnkiConnector', () => {
     );
     expect(analysis.cardsToDelete.map((card) => card.existingCardId)).toEqual([11]);
     expect(requests('findNotes').map((request) => request.params?.query)).toContain(
-      `deck:"Default" tag:panda-zap tag:${mineTag}`
+      pluginNoteQuery({ deckName: 'Default', sourceTag: mineTag })
     );
 
     const result = await connector.syncCards([], 'mine.md', undefined, true, [11]);
     expect(result.deletion).toEqual({ deletedCount: 1, failed: false });
     expect(requests('deleteNotes').map((request) => request.params?.notes)).toEqual([[11]]);
+  });
+
+  it('keeps analysis in the literal deck when a sibling deck matches its wildcards', async () => {
+    const path = 'Folder/Topic (draft)_1.md';
+    const deckName = 'Folder::Topic (draft)_1';
+    const tag = sourceTag(path);
+    installFakeAnki(requestUrl, {
+      notes: [
+        { noteId: 11, front: 'Old', back: 'answer', tags: ['panda-zap', tag], cards: [11] },
+        { noteId: 22, front: 'New', back: 'answer', tags: ['panda-zap', tag], cards: [22] },
+      ],
+      cards: [
+        { cardId: 11, note: 11, deckName: `${deckName}::Child` },
+        { cardId: 22, note: 22, deckName: 'Folder::Topic (draft)X1' },
+      ],
+    });
+
+    const card = { question: 'New', answer: 'answer' };
+    const analysis = await new AnkiConnector(settings, app).analyzeSyncOperation([card], path);
+    expect(analysis.cardsToAdd).toEqual([{ card, deckName }]);
+    expect(analysis.cardsToDelete.map((entry) => entry.existingCardId)).toEqual([11]);
+    expect(requests('notesInfo').map(({ params }) => params?.notes)).toEqual([[11], [11]]);
+  });
+
+  it('detects only exact source tags for sync on save and emptied notes', async () => {
+    const path = 'Folder/Topic (draft)_1.md';
+    const tag = sourceTag(path);
+    const legacy = legacySourceTag(path);
+    const anki = installFakeAnki(requestUrl, {
+      notes: [
+        { noteId: 11, front: 'Q', back: 'A', tags: ['panda-zap', tag, `${tag}::Child`], cards: [] },
+        {
+          noteId: 22,
+          front: 'Q',
+          back: 'A',
+          tags: ['panda-zap', tag.replace(/_/g, 'X')],
+          cards: [],
+        },
+        {
+          noteId: 33,
+          front: 'Q',
+          back: 'A',
+          tags: ['panda-zap', `${tag}::Child`, `${legacy}::Child`],
+          cards: [],
+        },
+      ],
+    });
+
+    const connector = new AnkiConnector(settings, app);
+    expect(await connector.hasNotesForSourceTag(path)).toBe(true);
+    expect((await connector.analyzeSyncOperation([], path)).cardsToDelete).toMatchObject([
+      { existingCardId: 11 },
+    ]);
+    expect(requests('notesInfo').map(({ params }) => params?.notes)).toEqual([
+      [11, 33],
+      [11, 33],
+    ]);
+    anki.notes.shift();
+    expect(await connector.hasNotesForSourceTag(path)).toBe(false);
   });
 
   it('finds an emptied note by exact source tag after its deck override was removed', async () => {
@@ -536,7 +600,7 @@ describe('AnkiConnector', () => {
     const analysis = await connector.analyzeSyncOperation([], 'mine.md', 'Nothing left here');
     const queries = requests('findNotes').map(queryOf);
     // One exact-tag lookup: no deck filter and no shared legacy tag.
-    expect(queries).toEqual([`tag:panda-zap tag:${hashedTag}`]);
+    expect(queries).toEqual([pluginNoteQuery({ sourceTag: hashedTag })]);
     expect(queries.join(' ')).not.toContain('deck:');
     expect(analysis.cardsToDelete.map((card) => card.existingCardId)).toEqual([11]);
 
@@ -718,7 +782,7 @@ describe('AnkiConnector', () => {
         // The source-scoped deletion lookup sees nothing to delete here, so the
         // deck cache stays the only notesInfo lookup.
         const query = queryOf(request);
-        return response(query.includes(`tag:${mineSourceTag}`) ? [] : [11]);
+        return response(query.endsWith(pluginNoteQuery({ sourceTag: mineSourceTag })) ? [] : [11]);
       }
       if (request.action === 'notesInfo') return response([note(11, 'Q', 'A', [mineSourceTag])]);
       if (request.action === 'updateNoteTags') return response(null);
@@ -1127,5 +1191,63 @@ describe('AnkiConnector', () => {
     expect(anki.cards[0].deckName).toBe('other::renamed');
     expect(anki.notes[0].tags).toEqual(['panda-zap', oldTag]);
     expect(anki.notes[0].tags).not.toContain(newTag);
+  });
+
+  it('migrates literal hashed and legacy tags without matching a wildcard lookalike', async () => {
+    const path = 'Topic (draft)_1.md';
+    const deckName = 'Topic (draft)_1';
+    const hashed = sourceTag(path);
+    const legacy = legacySourceTag(path);
+    const lookalike = hashed.replace(/_/g, 'X');
+    const renamed = 'renamed.md';
+    const tags = [hashed, legacy, lookalike, legacy];
+    const anki = installFakeAnki(requestUrl, {
+      notes: tags.map((tag, index) => ({
+        noteId: index + 1,
+        tags: ['panda-zap', tag],
+        front: 'Q',
+        back: 'A',
+        cards: [index + 1],
+      })),
+      cards: [deckName, deckName, deckName, 'Topic (draft)X1'].map((name, index) => ({
+        cardId: index + 1,
+        note: index + 1,
+        deckName: name,
+      })),
+    });
+
+    const connector = new AnkiConnector(settings, app);
+    expect(await connector.migrateSourceTag(path, renamed, 'Q: Q\nA: A')).toEqual({
+      migrated: 2,
+      unresolvedLegacy: false,
+    });
+    expect(anki.notes.map(({ tags }) => tags)).toEqual(
+      [sourceTag(renamed), sourceTag(renamed), lookalike, legacy].map((tag) => ['panda-zap', tag])
+    );
+    expect(anki.cards.map(({ deckName }) => deckName)).toEqual([
+      'renamed',
+      'renamed',
+      deckName,
+      'Topic (draft)X1',
+    ]);
+  });
+
+  it('does not retag or move a note with only descendant source tags', async () => {
+    const path = 'Topic (draft)_1.md';
+    const tags = ['panda-zap', `${sourceTag(path)}::Child`, `${legacySourceTag(path)}::Child`];
+    const anki = installFakeAnki(requestUrl, {
+      notes: [{ noteId: 11, front: 'Q', back: 'A', tags, cards: [11] }],
+      cards: [{ cardId: 11, note: 11, deckName: 'Topic (draft)_1' }],
+    });
+
+    const connector = new AnkiConnector(settings, app);
+    expect(await connector.migrateSourceTag(path, 'renamed.md', 'Q: Q\nA: A')).toEqual({
+      migrated: 0,
+      unresolvedLegacy: false,
+    });
+    expect(requests('notesInfo').map(({ params }) => params?.notes)).toEqual([[11]]);
+    expect(requests('updateNoteTags')).toEqual([]);
+    expect(requests('changeDeck')).toEqual([]);
+    expect(anki.notes[0].tags).toEqual(tags);
   });
 });
