@@ -1077,6 +1077,9 @@ export default class PandaZapPlugin extends Plugin {
           noteOptions
         );
         result.cards.push(...noteResult.cards);
+        if (noteResult.withheldDeletionIds?.length) {
+          (result.withheldDeletionIds ??= []).push(...noteResult.withheldDeletionIds);
+        }
         if (noteResult.deletion) {
           const previous = result.deletion;
           result.deletion = {

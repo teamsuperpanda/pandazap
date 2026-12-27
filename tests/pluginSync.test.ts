@@ -36,6 +36,7 @@ import {
   DEFAULT_SETTINGS,
   createBatchSyncContext,
   createSyncContext,
+  describeSyncResultNotice,
   type PandaZapSettings,
   type SyncRunOptions,
 } from '../src/sync/types';
@@ -481,6 +482,49 @@ describe('batch deletion in a shared default deck', () => {
     expect(deletions).toEqual([[12], [22]]);
     expect(anki.notes.map((note) => note.noteId).sort()).toEqual([11, 21]);
     expect(anki.cards.map((card) => card.cardId).sort()).toEqual([110, 210]);
+  });
+
+  it('keeps only the failed source note’s confirmed deletions', async () => {
+    const { plugin, anki } = sharedDeckPlugin();
+    const bContext = createBatchSyncContext(
+      new Map([
+        [
+          'one.md',
+          createSyncContext([{ question: 'One question', answer: 'Updated answer' }], 'one.md'),
+        ],
+        [
+          'two.md',
+          createSyncContext(
+            [{ question: 'Two question', answer: 'Two answer' }],
+            'two.md',
+            twoContent
+          ),
+        ],
+      ])
+    );
+    const analysis = await plugin.analyzeBatchSyncOperation(bContext);
+    const confirmed = new Map(
+      analysis.cardsToDelete.map((card) => [
+        card.notePath as string,
+        [card.existingCardId as number],
+      ])
+    );
+    anki.failActions.add('updateNoteFields');
+
+    const result = await plugin.syncBatchCards(bContext, true, confirmed);
+
+    expect(result.cards.map(({ status }) => status)).toEqual(['failed', 'skipped-identical']);
+    expect(result.withheldDeletionIds).toEqual([12]);
+    expect(result.deletion).toMatchObject({ deletedCount: 1, failed: false });
+    expect(describeSyncResultNotice(result)).toContain(
+      '1 deleted. Withheld 1 confirmed deletion because a card could not be saved.'
+    );
+    expect(
+      anki.requests
+        .filter(({ action }) => action === 'deleteNotes')
+        .map(({ params }) => params?.notes)
+    ).toEqual([[22]]);
+    expect(anki.notes.map(({ noteId }) => noteId)).toEqual([11, 12, 21]);
   });
 });
 

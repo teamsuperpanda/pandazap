@@ -9,6 +9,7 @@ import {
   describeSyncModalStatus,
   describeSyncResultNotice,
   formatSyncCardResult,
+  describeWithheldDeletions,
 } from '../sync/types';
 import { ANKI_CONNECT_VERSION } from '../constants';
 import { PreviewModal } from './PreviewModal';
@@ -418,6 +419,10 @@ export class SyncModal extends Modal {
         text: `Failed to delete notes: ${result.deletion.reason ?? 'Unknown error'}`,
       });
     }
+    if (result.withheldDeletionIds?.length) {
+      const item = resultsList.createDiv('panda-zap-result-item');
+      item.createSpan({ text: describeWithheldDeletions(result.withheldDeletionIds.length) });
+    }
 
     if (skipped.length > 0) {
       const section = new CollapsibleSection(this.resultsEl, {
@@ -434,7 +439,10 @@ export class SyncModal extends Modal {
     }
 
     // Show deletion details if deletions were actually performed
-    const cardsToDelete = this.controller.analysis?.cardsToDelete ?? [];
+    const withheldIds = new Set(result.withheldDeletionIds);
+    const cardsToDelete = (this.controller.analysis?.cardsToDelete ?? []).filter(
+      ({ existingCardId }) => existingCardId === undefined || !withheldIds.has(existingCardId)
+    );
     if (
       result.deletion &&
       !result.deletion.failed &&

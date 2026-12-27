@@ -2,6 +2,9 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+- Fixed: if a card cannot be saved to Anki, Panda Zap keeps the old cards and review history for that Obsidian note. Confirmed deletions for other notes can still proceed.
+
 ## [1.3.1] - 2026-12-20
 - Updated development dependencies to their latest compatible releases.
 - Security advisories for Vite and minimatch no longer affect the dependency tree.

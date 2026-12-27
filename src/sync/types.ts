@@ -140,6 +140,8 @@ export interface SyncDeletionResult {
 export interface SyncResult {
   cards: SyncCardResult[];
   deletion?: SyncDeletionResult;
+  /** Confirmed deletions not attempted because a card from their source note could not be saved. */
+  withheldDeletionIds?: number[];
 }
 
 /**
@@ -266,7 +268,14 @@ export function formatSyncResult(result: SyncResult): string[] {
         : `Deleted ${result.deletion.deletedCount} notes from Anki`
     );
   }
+  if (result.withheldDeletionIds?.length) {
+    lines.push(describeWithheldDeletions(result.withheldDeletionIds.length));
+  }
   return lines;
+}
+
+export function describeWithheldDeletions(count: number): string {
+  return `Withheld ${count} confirmed ${count === 1 ? 'deletion' : 'deletions'} because a card could not be saved.`;
 }
 
 /**
@@ -291,18 +300,21 @@ export function describeSyncResultNotice(
   const deleted = result.deletion && !result.deletion.failed ? result.deletion.deletedCount : 0;
   const deletionNote = deleted > 0 ? `, ${deleted} deleted` : '';
   const deletionFailedNote = result.deletion?.failed ? '; deletion failed' : '';
+  const deletionWithheldNote = result.withheldDeletionIds?.length
+    ? `. ${describeWithheldDeletions(result.withheldDeletionIds.length)}`
+    : '';
   // Reported apart from ordinary skips, so an Anki edit is never hidden in a count.
   const conflictNote = conflicts > 0 ? `, ${conflicts} changed in Anki` : '';
   const summary = `${succeeded} succeeded, ${failed} failed, ${skipped} skipped${conflictNote}`;
 
   if (progress?.cancelled) {
-    return `Cancelled after ${progress.done} of ${progress.total} cards: ${summary}${deletionNote}${deletionFailedNote}`;
+    return `Cancelled after ${progress.done} of ${progress.total} cards: ${summary}${deletionNote}${deletionFailedNote}${deletionWithheldNote}`;
   }
   if (total > 0 && failed === total) {
-    return `Sync failed: ${failed} of ${total} cards failed${deletionNote}${deletionFailedNote}`;
+    return `Sync failed: ${failed} of ${total} cards failed${deletionNote}${deletionFailedNote}${deletionWithheldNote}`;
   }
-  if (failed > 0 || result.deletion?.failed) {
-    return `Sync completed with issues: ${summary}${deletionNote}${deletionFailedNote}`;
+  if (failed > 0 || result.deletion?.failed || deletionWithheldNote) {
+    return `Sync completed with issues: ${summary}${deletionNote}${deletionFailedNote}${deletionWithheldNote}`;
   }
   return `Sync completed: ${succeeded} succeeded, ${skipped} skipped${conflictNote}${deletionNote}`;
 }
