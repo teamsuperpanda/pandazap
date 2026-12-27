@@ -477,6 +477,28 @@ describe('note rename migration', () => {
     expect(analysis.cardsToDelete).toEqual([]);
   });
 
+  it('does not duplicate an unresolved legacy tag when a migration retries', async () => {
+    const content = 'Deck:: Shared\nQ: Same question\nA: Answer';
+    const fromPath = 'a b.md';
+    const sibling = 'a_b.md';
+    const tag = legacySourceTag(fromPath).toLowerCase();
+    loadData.mockImplementation(async () => ({
+      ...DEFAULT_SETTINGS,
+      unresolvedLegacyTags: [tag],
+    }));
+    const harness = createHarness({ [fromPath]: content, [sibling]: content });
+    const plugin = await loadPlugin(harness);
+    addAnkiNote(anki, 11, ['panda-zap', tag], 'Shared', 'Same question');
+
+    await renameTo(harness, plugin, fromPath, 'renamed.md', content);
+
+    expect(plugin.settings.unresolvedLegacyTags).toEqual([tag]);
+    expect(saveData).toHaveBeenLastCalledWith(
+      expect.objectContaining({ unresolvedLegacyTags: [tag] })
+    );
+    expect(notices.join('\n')).toContain('Older Anki cards');
+  });
+
   it('does not retag a legacy sibling that shares the Front of the renamed note', async () => {
     const deepFolder = `deep/${'d'.repeat(80)}`;
     const xPath = `${deepFolder}/x.md`;

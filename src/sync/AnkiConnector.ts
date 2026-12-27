@@ -96,6 +96,8 @@ export class AnkiConnector {
   private settings: PandaZapSettings;
   private app: App;
   private noteCaches = new Map<string, Map<string, NoteCacheEntry[]>>();
+  /** Notes already warned about in the current user action. */
+  private reportedAmbiguousNotes = new Set<string>();
   private cacheKey: string;
   private client: AnkiConnectClient;
   private clientEndpoint: string;
@@ -138,6 +140,14 @@ export class AnkiConnector {
   /** Drop cached notes so the next lookup re-reads Anki. */
   invalidateCache(): void {
     this.noteCaches.clear();
+    this.reportedAmbiguousNotes.clear();
+  }
+
+  /** Warn at most once per note path during one analysis-and-sync action. */
+  private reportAmbiguousLegacyOnce(notePath: string): void {
+    if (this.reportedAmbiguousNotes.has(notePath)) return;
+    this.reportedAmbiguousNotes.add(notePath);
+    this.reportAmbiguousLegacy?.(notePath);
   }
 
   async testConnection(): Promise<AnkiConnectionState> {
@@ -197,6 +207,7 @@ export class AnkiConnector {
     }
 
     const deckName = this.getDeckName(notePath, noteContent);
+    if (notePath) this.reportedAmbiguousNotes.delete(notePath);
     let legacyIsUnique: boolean | undefined;
     const isUniqueLegacyPath = (path: string) => (legacyIsUnique ??= this.isUniqueLegacyPath(path));
     let ambiguousLegacy = false;
@@ -280,7 +291,7 @@ export class AnkiConnector {
       );
       if (deletion.ambiguousLegacy) ambiguousLegacy = true;
       analysis.cardsToDelete.push(...deletion.candidates);
-      if (ambiguousLegacy) this.reportAmbiguousLegacy?.(notePath);
+      if (ambiguousLegacy) this.reportAmbiguousLegacyOnce(notePath);
     }
 
     return analysis;
@@ -492,6 +503,22 @@ export class AnkiConnector {
             results.push({ card, status: 'conflict', deckName, reason: 'changed in Anki' });
             continue;
           }
+          // A retag or a new competing legacy sibling during the upload must
+          // not turn into an update or tag write on someone else's note.
+          const ownership = this.freshOwnership(reread, notePath ?? '', current);
+          if (ownership !== 'owned') {
+            if (ownership === 'ambiguous') ambiguousLegacy = true;
+            results.push({
+              card,
+              status: 'skipped-existing',
+              deckName,
+              reason:
+                ownership === 'foreign'
+                  ? 'matches a note from another source'
+                  : 'uncertain source ownership',
+            });
+            continue;
+          }
           current = reread;
           comparison = this.compareExistingCard(
             current,
@@ -585,7 +612,10 @@ export class AnkiConnector {
           const client = this.clientForCurrentEndpoint();
           const endpoint = this.clientEndpoint;
           const matching = await this.revalidateDeletions(client, endpoint, notePath, deletions);
-          if (isCancelled()) return result;
+          if (isCancelled()) {
+            if (notePath) this.reportedAmbiguousNotes.delete(notePath);
+            return result;
+          }
           const staleCount = deletions.size - matching.length;
           result.deletion = {
             deletedCount: 0,
@@ -609,7 +639,8 @@ export class AnkiConnector {
       }
     }
 
-    if (ambiguousLegacy && notePath) this.reportAmbiguousLegacy?.(notePath);
+    if (ambiguousLegacy && notePath) this.reportAmbiguousLegacyOnce(notePath);
+    if (notePath) this.reportedAmbiguousNotes.delete(notePath);
     return result;
   }
 
@@ -706,17 +737,38 @@ export class AnkiConnector {
     if (!fresh || !notePath) return fresh;
     // Ownership can change after the choice was cached: a retag or a newer
     // competing legacy candidate makes the note no longer safe to update.
-    const tags = sourceTags(notePath);
-    const freshOwnership = sourceTagOwnership(fresh.raw.tags, tags);
-    const cachedOwnership = sourceTagOwnership(cached.raw.tags, tags);
-    if (
-      !freshOwnership ||
-      (freshOwnership === 'legacy' &&
-        (cachedOwnership !== 'legacy' || !this.isUniqueLegacyPath(notePath)))
-    ) {
-      return 'ambiguous';
-    }
+    const ownership = this.freshOwnership(fresh, notePath, cached);
+    if (ownership !== 'owned') return 'ambiguous';
     return fresh;
+  }
+
+  /**
+   * Classifies a note reread from Anki against the expected source tags.
+   * Foreign tags or an untrusted legacy tag must never be written to.
+   */
+  private freshOwnership(
+    note: NoteCacheEntry,
+    notePath: string,
+    previous: NoteCacheEntry
+  ): 'owned' | 'foreign' | 'ambiguous' {
+    const tags = sourceTags(notePath);
+    const ownership = sourceTagOwnership(note.raw.tags, tags);
+    if (!ownership) {
+      const hasForeignTag = note.raw.tags?.some((tag) => {
+        const lower = tag.toLowerCase();
+        return (
+          lower.startsWith('source:') && !tags.some((expected) => lower === expected.toLowerCase())
+        );
+      });
+      return hasForeignTag ? 'foreign' : 'ambiguous';
+    }
+    if (ownership === 'legacy') {
+      const previousOwnership = sourceTagOwnership(previous.raw.tags, tags);
+      if (previousOwnership !== 'legacy' || !this.isUniqueLegacyPath(notePath)) {
+        return 'ambiguous';
+      }
+    }
+    return 'owned';
   }
 
   private async readExistingCard(noteId: number): Promise<NoteCacheEntry | null> {
@@ -1154,6 +1206,7 @@ export class AnkiConnector {
    * notes that were never synced alone.
    */
   async hasNotesForSourceTag(notePath: string, noteContent?: string): Promise<boolean> {
+    this.reportedAmbiguousNotes.delete(notePath);
     const deckName = this.getDeckName(notePath, noteContent);
     const tags = sourceTags(notePath);
     const [hashed, legacy] = tags;
@@ -1171,7 +1224,7 @@ export class AnkiConnector {
     );
     if (!legacyNotes.some((note) => sourceTagOwnership(note.tags, tags) === 'legacy')) return false;
     if (this.isUniqueLegacyPath(notePath)) return true;
-    this.reportAmbiguousLegacy?.(notePath);
+    this.reportAmbiguousLegacyOnce(notePath);
     return false;
   }
 

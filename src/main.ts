@@ -842,10 +842,13 @@ export default class PandaZapPlugin extends Plugin {
         // Older legacy cards could not be proven to belong to this note. They
         // stay in Anki as possible orphans. Remember the unresolved tag so a
         // sibling can't claim those cards now that the old path is gone.
-        this.settings.unresolvedLegacyTags = [
-          ...this.settings.unresolvedLegacyTags,
-          legacySourceTag(migration.fromPath).toLowerCase(),
-        ];
+        const unresolvedTag = legacySourceTag(migration.fromPath).toLowerCase();
+        if (!this.settings.unresolvedLegacyTags.includes(unresolvedTag)) {
+          this.settings.unresolvedLegacyTags = [
+            ...this.settings.unresolvedLegacyTags,
+            unresolvedTag,
+          ];
+        }
         new Notice(describeOrphanedLegacy(migration.toPath));
       }
 

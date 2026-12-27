@@ -77,7 +77,7 @@ function note(noteId: number, front: string, back: string, tags: string[]): Anki
   };
 }
 
-function localImage() {
+function localImage(markdownPaths: readonly string[] = []) {
   let contents = 'original image';
   const imageFile = Object.assign(new TFileMock(), {
     name: 'image.png',
@@ -86,7 +86,10 @@ function localImage() {
   });
   const imageApp = {
     metadataCache: { getFirstLinkpathDest: vi.fn(() => imageFile) },
-    vault: { readBinary: vi.fn(async () => new TextEncoder().encode(contents).buffer) },
+    vault: {
+      readBinary: vi.fn(async () => new TextEncoder().encode(contents).buffer),
+      getMarkdownFiles: () => markdownPaths.map((path) => ({ path })),
+    },
   } as unknown as ConstructorParameters<typeof AnkiConnector>[1];
   return {
     app: imageApp,
@@ -623,6 +626,11 @@ describe('AnkiConnector', () => {
       expect(anki.requests.map(({ action }) => action)).not.toContain('updateNoteFields');
       expect(anki.requests.map(({ action }) => action)).not.toContain('updateNoteTags');
       expect(anki.requests.map(({ action }) => action)).not.toContain('deleteNotes');
+      // Analysis and sync are one user action, so the warning fires once.
+      expect(report).toHaveBeenCalledTimes(1);
+
+      connector.invalidateCache();
+      await connector.analyzeSyncOperation(cards, path, content);
       expect(report).toHaveBeenCalledTimes(2);
     });
 
@@ -1263,6 +1271,68 @@ describe('AnkiConnector', () => {
     ]);
     expect(note.back).toBe(editedBack);
     expect(note.tags).toEqual(originalTags);
+    expect(requests('updateNoteFields')).toHaveLength(0);
+    expect(requests('updateNoteTags')).toHaveLength(0);
+  });
+
+  it('fails closed when a note is retagged to another source during its upload', async () => {
+    const image = localImage();
+    const connector = new AnkiConnector(deckSettings, image.app);
+    const anki = installFakeAnki(requestUrl);
+    expect((await connector.syncCards(imageCards, 'mine.md')).cards[0].status).toBe('added');
+    connector.invalidateCache();
+
+    const note = anki.notes[0];
+    const foreignTag = sourceTag('other.md');
+    const editedBack = note.back;
+    image.replace('replacement image');
+    anki.onStoreMediaFile = () => {
+      note.tags = ['panda-zap', foreignTag];
+    };
+
+    const result = await connector.syncCards(imageCards, 'mine.md');
+
+    expect(result.cards).toEqual([
+      {
+        card: imageCards[0],
+        status: 'skipped-existing',
+        deckName: 'Default',
+        reason: 'matches a note from another source',
+      },
+    ]);
+    expect(note.tags).toEqual(['panda-zap', foreignTag]);
+    expect(note.back).toBe(editedBack);
+    expect(requests('updateNoteFields')).toHaveLength(0);
+    expect(requests('updateNoteTags')).toHaveLength(0);
+  });
+
+  it('fails closed when a legacy note becomes ambiguous during its upload', async () => {
+    const image = localImage(['mine.md']);
+    const connector = new AnkiConnector(deckSettings, image.app);
+    const legacy = legacySourceTag('mine.md');
+    const anki = installFakeAnki(requestUrl, {
+      notes: [{ noteId: 11, front: 'Q', back: 'A', tags: ['panda-zap', legacy], cards: [11] }],
+      cards: [{ cardId: 11, note: 11, deckName: 'Default' }],
+    });
+    anki.onStoreMediaFile = () => {
+      connector.updateSettings({
+        ...deckSettings,
+        unresolvedLegacyTags: [legacy.toLowerCase()],
+      });
+    };
+
+    const result = await connector.syncCards(imageCards, 'mine.md');
+
+    expect(result.cards).toEqual([
+      {
+        card: imageCards[0],
+        status: 'skipped-existing',
+        deckName: 'Default',
+        reason: 'uncertain source ownership',
+      },
+    ]);
+    expect(anki.notes[0].tags).toEqual(['panda-zap', legacy]);
+    expect(anki.notes[0].back).toBe('A');
     expect(requests('updateNoteFields')).toHaveLength(0);
     expect(requests('updateNoteTags')).toHaveLength(0);
   });
