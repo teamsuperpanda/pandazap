@@ -146,6 +146,10 @@ export interface SyncDeletionResult {
 export interface SyncResult {
   cards: SyncCardResult[];
   deletion?: SyncDeletionResult;
+  /** Confirmed deletions not attempted because a card from their source note could not be saved. */
+  withheldDeletionIds?: number[];
+  /** Confirmed Anki note IDs claimed by more than one source in the batch. */
+  ambiguousDeletionIds?: number[];
 }
 
 /**
@@ -272,6 +276,24 @@ export function formatSyncResult(result: SyncResult): string[] {
         : `Deleted ${result.deletion.deletedCount} notes from Anki`
     );
   }
+  lines.push(...describeWithheldDeletions(result));
+  return lines;
+}
+
+export function describeWithheldDeletions(result: SyncResult): string[] {
+  const lines: string[] = [];
+  const writeFailures = result.withheldDeletionIds?.length ?? 0;
+  const ambiguous = result.ambiguousDeletionIds?.length ?? 0;
+  if (writeFailures > 0) {
+    lines.push(
+      `Withheld ${writeFailures} confirmed ${writeFailures === 1 ? 'deletion' : 'deletions'} because a card could not be saved.`
+    );
+  }
+  if (ambiguous > 0) {
+    lines.push(
+      `Withheld ${ambiguous} confirmed ${ambiguous === 1 ? 'deletion' : 'deletions'} because multiple Obsidian notes claimed the same Anki note.`
+    );
+  }
   return lines;
 }
 
@@ -297,18 +319,20 @@ export function describeSyncResultNotice(
   const deleted = result.deletion && !result.deletion.failed ? result.deletion.deletedCount : 0;
   const deletionNote = deleted > 0 ? `, ${deleted} deleted` : '';
   const deletionFailedNote = result.deletion?.failed ? '; deletion failed' : '';
+  const withheldMessages = describeWithheldDeletions(result);
+  const deletionWithheldNote = withheldMessages.length ? `. ${withheldMessages.join(' ')}` : '';
   // Reported apart from ordinary skips, so an Anki edit is never hidden in a count.
   const conflictNote = conflicts > 0 ? `, ${conflicts} changed in Anki` : '';
   const summary = `${succeeded} succeeded, ${failed} failed, ${skipped} skipped${conflictNote}`;
 
   if (progress?.cancelled) {
-    return `Cancelled after ${progress.done} of ${progress.total} cards: ${summary}${deletionNote}${deletionFailedNote}`;
+    return `Cancelled after ${progress.done} of ${progress.total} cards: ${summary}${deletionNote}${deletionFailedNote}${deletionWithheldNote}`;
   }
   if (total > 0 && failed === total) {
-    return `Sync failed: ${failed} of ${total} cards failed${deletionNote}${deletionFailedNote}`;
+    return `Sync failed: ${failed} of ${total} cards failed${deletionNote}${deletionFailedNote}${deletionWithheldNote}`;
   }
-  if (failed > 0 || result.deletion?.failed) {
-    return `Sync completed with issues: ${summary}${deletionNote}${deletionFailedNote}`;
+  if (failed > 0 || result.deletion?.failed || deletionWithheldNote) {
+    return `Sync completed with issues: ${summary}${deletionNote}${deletionFailedNote}${deletionWithheldNote}`;
   }
   return `Sync completed: ${succeeded} succeeded, ${skipped} skipped${conflictNote}${deletionNote}`;
 }

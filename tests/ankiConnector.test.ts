@@ -10,6 +10,7 @@ vi.mock('obsidian', () => ({
   requestUrl,
 }));
 
+import { TFile } from 'obsidian';
 import { AnkiConnector } from '../src/sync/AnkiConnector';
 import { pluginNoteQuery } from '../src/sync/ankiSearch';
 import { legacySourceTag, sourceTag } from '../src/sync/sourceTags';
@@ -224,7 +225,9 @@ describe('AnkiConnector', () => {
     const result = await new AnkiConnector(settings, app).syncCards(
       [{ question: 'Q', answer: 'A' }],
       'mine.md',
-      'Q: Q\nA: A'
+      'Q: Q\nA: A',
+      true,
+      [11]
     );
 
     expect(result.cards).toEqual([
@@ -234,6 +237,8 @@ describe('AnkiConnector', () => {
         reason: 'Anki returned invalid note ID from addNote',
       },
     ]);
+    expect(result.withheldDeletionIds).toEqual([11]);
+    expect(requests('deleteNotes')).toEqual([]);
   });
 
   it('reports a failed deletion when deleteNotes does not return null', async () => {
@@ -667,6 +672,7 @@ describe('AnkiConnector', () => {
       if (body.action === 'createDeck') return response(1);
       if (body.action === 'findNotes') return response([22]);
       if (body.action === 'notesInfo') return response([note(22, 'Q', 'A', [mineSourceTag])]);
+      if (body.action === 'updateNoteTags') return response(null);
       if (body.action === 'deleteNotes') {
         expect(body.params?.notes).toEqual([11]);
         return response(null);
@@ -757,6 +763,55 @@ describe('AnkiConnector', () => {
     expect(formatSyncResult(result)).toEqual(['Image failed (image.png): media failed']);
     expect(requestUrl.mock.calls.map(actionOf)).not.toContain('addNote');
     expect(requestUrl.mock.calls.map(actionOf)).not.toContain('updateNoteFields');
+  });
+
+  it('keeps the old Anki note when a renamed question cannot upload its image', async () => {
+    const path = 'mine.md';
+    const image = Object.assign(new TFile(), {
+      name: 'image.png',
+      path: 'image.png',
+      stat: { size: 1 },
+    });
+    const imageApp = {
+      metadataCache: { getFirstLinkpathDest: () => image },
+      vault: { readBinary: async () => new ArrayBuffer(1) },
+    } as unknown as ConstructorParameters<typeof AnkiConnector>[1];
+    const connector = new AnkiConnector(deckSettings, imageApp);
+    const anki = installFakeAnki(requestUrl, {
+      notes: [
+        {
+          noteId: 11,
+          front: 'Original question',
+          back: 'Answer',
+          tags: ['panda-zap', sourceTag(path)],
+          cards: [110],
+        },
+      ],
+      cards: [{ cardId: 110, note: 11, deckName: 'Default' }],
+    });
+    const replacement = { question: 'Renamed question', answer: 'Answer', image: 'image.png' };
+    const analysis = await connector.analyzeSyncOperation([replacement], path);
+    expect(analysis.cardsToAdd.map(({ card }) => card)).toEqual([replacement]);
+    const confirmedIds = analysis.cardsToDelete.flatMap(({ existingCardId }) =>
+      existingCardId === undefined ? [] : [existingCardId]
+    );
+    expect(confirmedIds).toEqual([11]);
+
+    anki.failActions.add('storeMediaFile');
+    const result = await connector.syncCards([replacement], path, undefined, true, confirmedIds);
+
+    expect(result.cards).toEqual([
+      { card: replacement, status: 'image-failed', reason: 'storeMediaFile failed' },
+    ]);
+    expect(result.withheldDeletionIds).toEqual([11]);
+    expect(result.deletion).toBeUndefined();
+    expect(formatSyncResult(result)).toContain(
+      'Withheld 1 confirmed deletion because a card could not be saved.'
+    );
+    expect(requests('storeMediaFile')).toHaveLength(1);
+    expect(requests('deleteNotes')).toEqual([]);
+    expect(anki.notes.map(({ noteId }) => noteId)).toEqual([11]);
+    expect(anki.cards.map(({ cardId }) => cardId)).toEqual([110]);
   });
 
   it('previews and updates changed bytes at the same path without overwriting the old image', async () => {

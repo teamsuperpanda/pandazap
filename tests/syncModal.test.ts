@@ -349,6 +349,46 @@ describe('SyncModal view', () => {
     expect(plugin.syncBatchCards).not.toHaveBeenCalled();
   });
 
+  it('reports withheld deletions without listing them as deleted in a partial batch', async () => {
+    const batchContext = createBatchSyncContext(
+      new Map([
+        ['one.md', createSyncContext([], 'one.md')],
+        ['two.md', createSyncContext([], 'two.md')],
+      ])
+    );
+    const plugin = pluginStub({
+      batchAnalysis: analysis({
+        cardsToDelete: [
+          deletion(11, 'one.md'),
+          deletion(12, 'two.md'),
+          deletion(13, 'one.md'),
+          deletion(13, 'two.md'),
+        ],
+      }),
+    });
+    plugin.syncBatchCards.mockResolvedValue({
+      cards: [{ card: { question: 'Replacement', answer: 'A' }, status: 'failed' }],
+      deletion: { deletedCount: 1, failed: false },
+      withheldDeletionIds: [11],
+      ambiguousDeletionIds: [13],
+    });
+    vi.spyOn(ConfirmDeleteModal.prototype, 'confirm').mockResolvedValue(true);
+    const modal = await openModal(plugin, batchContext);
+
+    clickButton(content(modal), 'Sync to Anki');
+    await vi.waitFor(() => expect(modal.controller.phase).toBe('done'));
+
+    const text = textOf(content(modal));
+    expect(text).toContain('Withheld 1 confirmed deletion because a card could not be saved.');
+    expect(text).toContain(
+      'Withheld 1 confirmed deletion because multiple Obsidian notes claimed the same Anki note.'
+    );
+    expect(text).toContain('Deleted notes (1)');
+    expect(text).toContain('Deleted: Removed question (id: 12)');
+    expect(text).not.toContain('Deleted: Removed question (id: 11)');
+    expect(text).not.toContain('Deleted: Removed question (id: 13)');
+  });
+
   it('renders the skipped results in a keyboard-operable collapsible section', async () => {
     const result: SyncResult = {
       cards: [{ card: { question: 'Q', answer: 'A' }, status: 'skipped-existing' }],

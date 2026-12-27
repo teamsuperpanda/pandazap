@@ -495,6 +495,16 @@ export class AnkiConnector {
             ).cardsToDelete
               .map((d) => d.existingCardId)
               .filter((id): id is number => id !== undefined);
+        // A rejected add (even a duplicate) does not prove that this source
+        // note's replacement was saved. Keep its old notes and review history.
+        const writeFailed = results.some(
+          ({ status }) =>
+            status === 'failed' || status === 'image-failed' || status === 'skipped-existing'
+        );
+        if (toDelete.length > 0 && writeFailed) {
+          result.withheldDeletionIds = toDelete;
+          return result;
+        }
         if (toDelete.length > 0) {
           parseNullResult(
             await this.ankiConnectRequest('deleteNotes', { notes: toDelete }),

@@ -3,6 +3,7 @@
 All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
+- Fixed: if a card cannot be saved to Anki, Panda Zap keeps the old cards and review history for that Obsidian note. Confirmed deletions for other notes can still proceed unless multiple notes claim the same Anki card.
 - Fixed: syncing a replacement image no longer changes the image on an Anki card skipped because it was edited in Anki.
 - Fixed: image uploads no longer overwrite a same-named media file edited in Anki, and a card edited or removed during an upload is reported as a conflict.
 - Fixed: turning off sync on save stops pending runs without showing a new sync status.

@@ -1052,6 +1052,19 @@ export default class PandaZapPlugin extends Plugin {
     }
 
     try {
+      // A shared Anki ID must not be deleted by one source if another source
+      // would keep it. Exclude all multiply claimed IDs before any note syncs.
+      const ambiguousIds = new Set<number>();
+      if (deleteConfirmed && confirmedDeletionIdsByNote && !abort?.cancelled) {
+        const seenIds = new Set<number>();
+        for (const ids of confirmedDeletionIdsByNote.values()) {
+          for (const id of new Set(ids)) {
+            if (seenIds.has(id)) ambiguousIds.add(id);
+            seenIds.add(id);
+          }
+        }
+        if (ambiguousIds.size > 0) result.ambiguousDeletionIds = [...ambiguousIds];
+      }
       let noteStart = 0;
       for (const [notePath, context] of bContext.contexts) {
         if (abort?.cancelled) break;
@@ -1073,7 +1086,7 @@ export default class PandaZapPlugin extends Plugin {
         // Passing undefined would let the connector re-analyse and delete notes
         // the user never saw in the confirmation.
         const confirmedDeletionIds = confirmedDeletionIdsByNote
-          ? (confirmedDeletionIdsByNote.get(notePath) ?? [])
+          ? (confirmedDeletionIdsByNote.get(notePath) ?? []).filter((id) => !ambiguousIds.has(id))
           : undefined;
         const noteResult = await this.ankiConnector.syncCards(
           context.cards,
@@ -1085,6 +1098,9 @@ export default class PandaZapPlugin extends Plugin {
           noteOptions
         );
         result.cards.push(...noteResult.cards);
+        if (noteResult.withheldDeletionIds?.length) {
+          (result.withheldDeletionIds ??= []).push(...noteResult.withheldDeletionIds);
+        }
         if (noteResult.deletion) {
           const previous = result.deletion;
           result.deletion = {
