@@ -7,6 +7,12 @@ export function extractDeckOverride(content: string, overrideWord: string): stri
   return parseNoteHeader(content, overrideWord).deckOverride;
 }
 
+// Each repeated segment starts with a parenthesis group, so plain text runs
+// cannot be split into different repetitions when a closing delimiter is missing.
+const markdownImageSource = String.raw`!\[.*?\]\(([^()]*(?:\([^()]*\)[^()]*)*)\)`;
+const fullMarkdownImage = new RegExp(`^${markdownImageSource}$`);
+const embeddedMarkdownImage = new RegExp(markdownImageSource);
+
 function parseImagePath(text: string): string | null {
   if (!text) return null;
   let clean = text.trim();
@@ -21,7 +27,7 @@ function parseImagePath(text: string): string | null {
     return clean.trim();
   }
 
-  const mdMatch = clean.match(/^!\[.*?\]\(((?:[^()]+|\([^()]*\))*)\)$/);
+  const mdMatch = clean.match(fullMarkdownImage);
   if (mdMatch) {
     const dest = mdMatch[1];
     const angleMatch = dest.match(/^<([^>]+)>\s*$/);
@@ -42,7 +48,7 @@ function parseImagePath(text: string): string | null {
     return pipeIndex !== -1 ? inner.substring(0, pipeIndex).trim() : inner.trim();
   }
 
-  const mdFind = clean.match(/!\[.*?\]\(((?:[^()]+|\([^()]*\))*)\)/);
+  const mdFind = clean.match(embeddedMarkdownImage);
   if (mdFind) {
     const d = mdFind[1];
     const titleSplit = d.match(/^(.*?)\s+(?:"|')(.*)(?:"|')$/);
